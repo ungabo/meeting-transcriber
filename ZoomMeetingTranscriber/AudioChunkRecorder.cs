@@ -9,10 +9,11 @@ public sealed class AudioChunkRecorder : IDisposable
     private readonly string _sourceKind;
     private readonly Func<IWaveIn> _captureFactory;
     private readonly string _sessionDirectory;
-    private readonly double _chunkSeconds;
-    private readonly double _overlapSeconds;
+    private readonly string _filePrefix;
     private readonly object _gate = new();
 
+    private double _chunkSeconds;
+    private double _overlapSeconds;
     private IWaveIn? _capture;
     private Mp3ArchiveWriter? _archiveWriter;
     private WaveFileWriter? _chunkWriter;
@@ -26,6 +27,7 @@ public sealed class AudioChunkRecorder : IDisposable
     private double _chunkPeak;
     private int _chunkIndex;
     private bool _isStopping;
+    private bool _isPaused;
     private byte[] _overlapBuffer = [];
     private int _overlapBufferBytes;
 
@@ -41,6 +43,7 @@ public sealed class AudioChunkRecorder : IDisposable
         _sourceKind = sourceKind;
         _captureFactory = captureFactory;
         _sessionDirectory = sessionDirectory;
+        _filePrefix = $"{_sourceKind}-{Guid.NewGuid():N}";
         _chunkSeconds = Math.Max(5, chunkSeconds);
         _overlapSeconds = Math.Max(0, Math.Min(overlapSeconds, Math.Max(0, _chunkSeconds - 1)));
     }
@@ -68,7 +71,7 @@ public sealed class AudioChunkRecorder : IDisposable
                 throw new InvalidOperationException("FFmpeg was not found. MP3 recording needs ffmpeg.exe.");
             }
 
-            var archivePath = Path.Combine(_sessionDirectory, $"{_sourceKind}-audio.mp3");
+            var archivePath = CreateUniqueArchivePath();
             _archiveWriter = new Mp3ArchiveWriter(ffmpegPath, archivePath, _capture.WaveFormat);
             StartNextChunk();
             _capture.StartRecording();
@@ -99,6 +102,52 @@ public sealed class AudioChunkRecorder : IDisposable
         }
     }
 
+    public void UpdateChunkSettings(double chunkSeconds, double overlapSeconds)
+    {
+        lock (_gate)
+        {
+            _chunkSeconds = Math.Max(5, chunkSeconds);
+            _overlapSeconds = Math.Max(0, Math.Min(overlapSeconds, Math.Max(0, _chunkSeconds - 1)));
+
+            if (_capture is not null)
+            {
+                TrimOverlapBufferToLimit(_capture.WaveFormat);
+                if (!_isPaused && _chunkWriter is not null && _newBytesWrittenInChunk >= ChunkByteLimit(_capture.WaveFormat))
+                {
+                    FinishCurrentChunk();
+                }
+            }
+        }
+    }
+
+    public void SetPaused(bool paused)
+    {
+        lock (_gate)
+        {
+            if (_isPaused == paused)
+            {
+                return;
+            }
+
+            if (paused)
+            {
+                if (_chunkWriter is not null && _bytesWrittenInChunk > 0)
+                {
+                    FinishCurrentChunk();
+                }
+                else
+                {
+                    DiscardCurrentChunk();
+                }
+
+                _overlapBuffer = [];
+                _overlapBufferBytes = 0;
+            }
+
+            _isPaused = paused;
+        }
+    }
+
     public void Dispose()
     {
         Stop();
@@ -110,6 +159,7 @@ public sealed class AudioChunkRecorder : IDisposable
     private void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
         AudioLevelEventArgs? levelEvent = null;
+        var skipRecording = false;
 
         lock (_gate)
         {
@@ -118,54 +168,62 @@ public sealed class AudioChunkRecorder : IDisposable
                 return;
             }
 
-            _archiveWriter.Write(e.Buffer, 0, e.BytesRecorded);
-
             var stats = AudioSampleStats.FromBuffer(e.Buffer, 0, e.BytesRecorded, _capture.WaveFormat);
             levelEvent = new AudioLevelEventArgs(_sourceKind, stats.Rms, stats.Peak);
 
-            var offset = 0;
-            var remaining = e.BytesRecorded;
-            while (remaining > 0)
+            if (_isPaused)
             {
-                if (_chunkWriter is null)
+                skipRecording = true;
+            }
+
+            if (!skipRecording)
+            {
+                _archiveWriter.Write(e.Buffer, 0, e.BytesRecorded);
+
+                var offset = 0;
+                var remaining = e.BytesRecorded;
+                while (remaining > 0)
                 {
-                    StartNextChunk();
-                }
+                    if (_chunkWriter is null)
+                    {
+                        StartNextChunk();
+                    }
 
-                var chunkLimit = ChunkByteLimit(_capture.WaveFormat);
-                var space = chunkLimit - _newBytesWrittenInChunk;
-                if (space <= 0)
-                {
-                    FinishCurrentChunk();
-                    continue;
-                }
+                    var chunkLimit = ChunkByteLimit(_capture.WaveFormat);
+                    var space = chunkLimit - _newBytesWrittenInChunk;
+                    if (space <= 0)
+                    {
+                        FinishCurrentChunk();
+                        continue;
+                    }
 
-                var toWrite = (int)Math.Min(remaining, space);
-                var blockAlign = Math.Max(1, _capture.WaveFormat.BlockAlign);
-                toWrite -= toWrite % blockAlign;
-                if (toWrite <= 0)
-                {
-                    break;
-                }
+                    var toWrite = (int)Math.Min(remaining, space);
+                    var blockAlign = Math.Max(1, _capture.WaveFormat.BlockAlign);
+                    toWrite -= toWrite % blockAlign;
+                    if (toWrite <= 0)
+                    {
+                        break;
+                    }
 
-                _chunkWriter!.Write(e.Buffer, offset, toWrite);
-                _chunkWriter.Flush();
+                    _chunkWriter!.Write(e.Buffer, offset, toWrite);
+                    _chunkWriter.Flush();
 
-                var chunkStats = AudioSampleStats.FromBuffer(e.Buffer, offset, toWrite, _capture.WaveFormat);
-                _chunkSumSquares += chunkStats.SumSquares;
-                _chunkSampleCount += chunkStats.SampleCount;
-                _chunkPeak = Math.Max(_chunkPeak, chunkStats.Peak);
+                    var chunkStats = AudioSampleStats.FromBuffer(e.Buffer, offset, toWrite, _capture.WaveFormat);
+                    _chunkSumSquares += chunkStats.SumSquares;
+                    _chunkSampleCount += chunkStats.SampleCount;
+                    _chunkPeak = Math.Max(_chunkPeak, chunkStats.Peak);
 
-                _bytesWrittenInChunk += toWrite;
-                _newBytesWrittenInChunk += toWrite;
-                _bytesWrittenTotal += toWrite;
-                UpdateOverlapBuffer(e.Buffer, offset, toWrite, _capture.WaveFormat);
-                offset += toWrite;
-                remaining -= toWrite;
+                    _bytesWrittenInChunk += toWrite;
+                    _newBytesWrittenInChunk += toWrite;
+                    _bytesWrittenTotal += toWrite;
+                    UpdateOverlapBuffer(e.Buffer, offset, toWrite, _capture.WaveFormat);
+                    offset += toWrite;
+                    remaining -= toWrite;
 
-                if (_newBytesWrittenInChunk >= chunkLimit)
-                {
-                    FinishCurrentChunk();
+                    if (_newBytesWrittenInChunk >= chunkLimit)
+                    {
+                        FinishCurrentChunk();
+                    }
                 }
             }
         }
@@ -183,7 +241,7 @@ public sealed class AudioChunkRecorder : IDisposable
 
     private void StartNextChunk()
     {
-        if (_capture is null)
+        if (_capture is null || _isPaused)
         {
             return;
         }
@@ -196,7 +254,7 @@ public sealed class AudioChunkRecorder : IDisposable
         _chunkSumSquares = 0;
         _chunkSampleCount = 0;
         _chunkPeak = 0;
-        _currentChunkPath = Path.Combine(ChunksDirectory, $"{_sourceKind}-{_chunkIndex:0000}.wav");
+        _currentChunkPath = Path.Combine(ChunksDirectory, $"{_filePrefix}-{_chunkIndex:0000}.wav");
         _chunkWriter = new WaveFileWriter(_currentChunkPath, _capture.WaveFormat);
 
         if (overlapBytes > 0)
@@ -243,6 +301,8 @@ public sealed class AudioChunkRecorder : IDisposable
         {
             TryDelete(path);
         }
+
+        _currentChunkPath = null;
     }
 
     private void FinishRecording()
@@ -264,6 +324,44 @@ public sealed class AudioChunkRecorder : IDisposable
                 _capture.Dispose();
                 _capture = null;
             }
+        }
+    }
+
+    private string CreateUniqueArchivePath()
+    {
+        var basePath = Path.Combine(_sessionDirectory, $"{_sourceKind}-audio.mp3");
+        if (!File.Exists(basePath))
+        {
+            return basePath;
+        }
+
+        for (var index = 2; index < 1000; index++)
+        {
+            var candidate = Path.Combine(_sessionDirectory, $"{_sourceKind}-audio-{index}.mp3");
+            if (!File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return Path.Combine(_sessionDirectory, $"{_sourceKind}-audio-{DateTimeOffset.Now:HHmmssfff}.mp3");
+    }
+
+    private void DiscardCurrentChunk()
+    {
+        var path = _currentChunkPath;
+        _chunkWriter?.Dispose();
+        _chunkWriter = null;
+        _currentChunkPath = null;
+        _bytesWrittenInChunk = 0;
+        _newBytesWrittenInChunk = 0;
+        _chunkSumSquares = 0;
+        _chunkSampleCount = 0;
+        _chunkPeak = 0;
+
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            TryDelete(path);
         }
     }
 
@@ -315,6 +413,27 @@ public sealed class AudioChunkRecorder : IDisposable
 
         Buffer.BlockCopy(buffer, offset, _overlapBuffer, _overlapBufferBytes, count);
         _overlapBufferBytes += count;
+    }
+
+    private void TrimOverlapBufferToLimit(WaveFormat format)
+    {
+        var limit = (int)Math.Min(int.MaxValue, OverlapByteLimit(format));
+        if (limit <= 0)
+        {
+            _overlapBuffer = [];
+            _overlapBufferBytes = 0;
+            return;
+        }
+
+        if (_overlapBufferBytes <= limit)
+        {
+            return;
+        }
+
+        var trimmed = new byte[limit];
+        Buffer.BlockCopy(_overlapBuffer, _overlapBufferBytes - limit, trimmed, 0, limit);
+        _overlapBuffer = trimmed;
+        _overlapBufferBytes = limit;
     }
 
     private static TimeSpan BytesToDuration(long bytes, WaveFormat format)

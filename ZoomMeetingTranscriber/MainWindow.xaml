@@ -34,6 +34,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
@@ -70,6 +71,7 @@
 
             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top">
                 <Button x:Name="StartButton" Content="Start" Click="StartButton_Click" Background="#146C43" Foreground="White" FontWeight="SemiBold"/>
+                <Button x:Name="PauseButton" Content="Pause" Click="PauseButton_Click" IsEnabled="False"/>
                 <Button x:Name="StopButton" Content="Stop" Click="StopButton_Click" IsEnabled="False"/>
             </StackPanel>
         </Grid>
@@ -86,6 +88,7 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="110"/>
@@ -93,6 +96,7 @@
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="120"/>
                         <ColumnDefinition Width="84"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
                     <TextBlock Grid.Row="0" Text="Python" Foreground="#5A6675" VerticalAlignment="Center"/>
@@ -115,44 +119,132 @@
                     <TextBox x:Name="OutputFolderTextBox" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,0,14,0"/>
                     <TextBlock Grid.Row="2" Grid.Column="3" Text="Overlap sec" Foreground="#5A6675" VerticalAlignment="Center"/>
                     <TextBox x:Name="OverlapSecondsTextBox" Grid.Row="2" Grid.Column="4"/>
+
+                    <TextBlock Grid.Row="3" Text="Meeting name" Foreground="#5A6675" VerticalAlignment="Center" Margin="0,6,0,0"/>
+                    <TextBox x:Name="MeetingNameTextBox" Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,6,14,0"/>
+                    <CheckBox x:Name="AutoPauseCheckBox"
+                              Grid.Row="3"
+                              Grid.Column="3"
+                              Content="Auto-pause"
+                              VerticalAlignment="Center"
+                              Margin="0,6,0,0"/>
+                    <TextBox x:Name="AutoPauseSecondsTextBox" Grid.Row="3" Grid.Column="4" Margin="0,6,8,0"/>
+                    <Button x:Name="ApplySettingsButton"
+                            Grid.Row="3"
+                            Grid.Column="5"
+                            Content="Apply"
+                            Click="ApplySettingsButton_Click"
+                            Margin="0,6,0,0"/>
                 </Grid>
             </Border>
         </Expander>
 
-        <Grid Grid.Row="2">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="*"/>
-                <RowDefinition Height="6"/>
-                <RowDefinition Height="96"/>
-            </Grid.RowDefinitions>
+        <Border x:Name="PauseBanner"
+                Grid.Row="2"
+                Visibility="Collapsed"
+                Background="#B42318"
+                Padding="10,7"
+                Margin="0,0,0,8">
+            <TextBlock x:Name="PauseBannerText"
+                       Text="PAUSED"
+                       Foreground="White"
+                       FontWeight="SemiBold"
+                       HorizontalAlignment="Center"/>
+        </Border>
 
-            <TextBox x:Name="TranscriptTextBox"
-                     Grid.Row="0"
-                     IsReadOnly="True"
-                     AcceptsReturn="True"
-                     TextWrapping="Wrap"
-                     VerticalScrollBarVisibility="Auto"
-                     Background="White"
-                     BorderBrush="#D8DEE6"
-                     FontFamily="Consolas"
-                     FontSize="14"/>
+        <Grid Grid.Row="3">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="8"/>
+                <ColumnDefinition Width="310"/>
+            </Grid.ColumnDefinitions>
 
-            <GridSplitter Grid.Row="1"
-                          Height="6"
+            <Grid Grid.Column="0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="6"/>
+                    <RowDefinition Height="96"/>
+                </Grid.RowDefinitions>
+
+                <TextBox x:Name="TranscriptTextBox"
+                         Grid.Row="0"
+                         IsReadOnly="True"
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
+                         VerticalScrollBarVisibility="Auto"
+                         Background="White"
+                         BorderBrush="#D8DEE6"
+                         FontFamily="Consolas"
+                         FontSize="14"/>
+
+                <GridSplitter Grid.Row="1"
+                              Height="6"
+                              HorizontalAlignment="Stretch"
+                              VerticalAlignment="Stretch"
+                              ResizeDirection="Rows"
+                              Background="#D8DEE6"/>
+
+                <TextBox x:Name="LogTextBox"
+                         Grid.Row="2"
+                         IsReadOnly="True"
+                         AcceptsReturn="True"
+                         VerticalScrollBarVisibility="Auto"
+                         Background="#FFFFFF"
+                         BorderBrush="#D8DEE6"
+                         FontFamily="Consolas"
+                         FontSize="12"/>
+            </Grid>
+
+            <GridSplitter Grid.Column="1"
+                          Width="8"
                           HorizontalAlignment="Stretch"
                           VerticalAlignment="Stretch"
-                          ResizeDirection="Rows"
+                          ResizeDirection="Columns"
                           Background="#D8DEE6"/>
 
-            <TextBox x:Name="LogTextBox"
-                     Grid.Row="2"
-                     IsReadOnly="True"
-                     AcceptsReturn="True"
-                     VerticalScrollBarVisibility="Auto"
-                     Background="#FFFFFF"
-                     BorderBrush="#D8DEE6"
-                     FontFamily="Consolas"
-                     FontSize="12"/>
+            <Border Grid.Column="2" Background="White" BorderBrush="#D8DEE6" BorderThickness="1" Padding="10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Text="Current files" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                    <WrapPanel Grid.Row="1" Margin="0,0,0,12">
+                        <Button x:Name="OpenCurrentFolderButton" Content="Folder" Click="OpenCurrentFolderButton_Click"/>
+                        <Button x:Name="OpenCurrentTranscriptButton" Content="Transcript" Click="OpenCurrentTranscriptButton_Click"/>
+                        <Button x:Name="OpenCurrentDiarizedButton" Content="Diarized" Click="OpenCurrentDiarizedButton_Click"/>
+                        <Button x:Name="OpenCurrentComputerAudioButton" Content="Computer MP3" Click="OpenCurrentComputerAudioButton_Click"/>
+                        <Button x:Name="OpenCurrentMicAudioButton" Content="Mic MP3" Click="OpenCurrentMicAudioButton_Click"/>
+                    </WrapPanel>
+
+                    <Grid Grid.Row="2" Margin="0,2,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Previous meetings" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                        <Button Grid.Column="1" Content="Refresh" Click="RefreshMeetingsButton_Click" Margin="0"/>
+                    </Grid>
+
+                    <ListBox x:Name="PreviousMeetingsListBox"
+                             Grid.Row="3"
+                             SelectionChanged="PreviousMeetingsListBox_SelectionChanged"
+                             BorderBrush="#D8DEE6"
+                             FontSize="12"/>
+
+                    <WrapPanel Grid.Row="4" Margin="0,10,0,0">
+                        <Button x:Name="OpenSelectedFolderButton" Content="Folder" Click="OpenSelectedFolderButton_Click"/>
+                        <Button x:Name="OpenSelectedTranscriptButton" Content="Transcript" Click="OpenSelectedTranscriptButton_Click"/>
+                        <Button x:Name="OpenSelectedDiarizedButton" Content="Diarized" Click="OpenSelectedDiarizedButton_Click"/>
+                        <Button x:Name="OpenSelectedAudioButton" Content="Audio" Click="OpenSelectedAudioButton_Click"/>
+                    </WrapPanel>
+                </Grid>
+            </Border>
         </Grid>
+
     </Grid>
 </Window>

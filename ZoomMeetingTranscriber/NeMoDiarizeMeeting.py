@@ -203,6 +203,8 @@ def load_segments(path):
                                 "start": float(segment.get("start", 0)),
                                 "end": float(segment.get("end", 0)),
                                 "text": text,
+                                "source": item.get("source") or segment.get("source", ""),
+                                "sourceName": item.get("sourceName") or item.get("source_name") or segment.get("sourceName", ""),
                             }
                         )
             else:
@@ -213,6 +215,8 @@ def load_segments(path):
                             "start": float(item.get("start", 0)),
                             "end": float(item.get("end", 0)),
                             "text": text,
+                            "source": item.get("source", ""),
+                            "sourceName": item.get("sourceName") or item.get("source_name") or "",
                         }
                     )
     segments.sort(key=lambda item: (item["start"], item["end"]))
@@ -419,8 +423,11 @@ def write_diarized_transcript(segments, turns, output_path):
         text = clean_text(segment.get("text"))
         if not text:
             continue
-        raw_speaker = speaker_for_segment(segment, turns)
-        speaker = mapping.get(raw_speaker, "Speaker 1")
+        if str(segment.get("source", "")).lower() == "microphone":
+            speaker = "Microphone"
+        else:
+            raw_speaker = speaker_for_segment(segment, turns)
+            speaker = mapping.get(raw_speaker, "Speaker 1")
         if speaker != current_speaker:
             if current_speaker and current_text:
                 paragraphs.append((current_speaker, clean_text(" ".join(current_text))))
@@ -436,7 +443,8 @@ def write_diarized_transcript(segments, turns, output_path):
         for speaker, text in paragraphs:
             handle.write(f"{speaker}: {text}\n\n")
 
-    return len(paragraphs), len(mapping)
+    speaker_count = len({speaker for speaker, _ in paragraphs})
+    return len(paragraphs), speaker_count
 
 
 def parse_args():
@@ -499,7 +507,11 @@ if __name__ == "__main__":
                 shutil.rmtree(work_root, ignore_errors=True)
             sys.exit(0)
 
-        turns = run_diarization(wav_path, work_root, max(1, args.max_speakers), segments)
+        diarization_segments = [segment for segment in segments if str(segment.get("source", "")).lower() != "microphone"]
+        if not diarization_segments:
+            diarization_segments = segments
+
+        turns = run_diarization(wav_path, work_root, max(1, args.max_speakers), diarization_segments)
         paragraph_count, speaker_count = write_diarized_transcript(segments, turns, output_path)
         status(f"Wrote {output_path} with {paragraph_count} speaker blocks across {speaker_count} detected speaker(s).")
         if not args.keep_work_dir:

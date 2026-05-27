@@ -28,6 +28,7 @@ Documents\Zoom Meeting Transcripts
 Each session contains:
 
 ```text
+meeting-info.json          meeting name/status metadata for the app history list
 transcript.txt
 computer-audio.mp3
 microphone-audio.mp3       if microphone capture is enabled
@@ -38,7 +39,12 @@ transcript-diarized.txt     created after Stop with Speaker 1 / Speaker 2 labels
 ## Notes
 
 - The app captures Windows loopback audio, so it transcribes what Zoom plays through the default speaker/headset device.
-- Enable **Also capture my microphone** if you want your local mic transcribed too.
+- Microphone capture is enabled by default, and can be turned off in settings.
+- Click **Apply** to save settings during a recording. Chunk length and overlap apply to the current session; Python/model/output folder changes are saved for the next session.
+- **Pause** stops writing audio and chunks while leaving level monitoring active. **Resume** starts writing again.
+- Optional **Auto-pause** pauses after the selected number of quiet seconds and resumes automatically when audio returns. A red banner stays visible while recording is paused.
+- The **Current files** buttons open the active session folder, transcript, diarized transcript, and MP3 files as soon as they exist.
+- The **Previous meetings** panel lists saved meetings by date and optional meeting name, with buttons to open their files.
 - Parakeet loads once per recording session, then incoming chunks are normalized to 16 kHz mono and transcribed live.
 - The live transcript and timestamped ASR segment file are appended as chunks finish, and the MP3 is streamed to disk while recording.
 - Chunks are processed through a single ordered queue so a slower chunk cannot appear after a later one in the transcript.

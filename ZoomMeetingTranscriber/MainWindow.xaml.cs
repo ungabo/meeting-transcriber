@@ -4,6 +4,8 @@ using System.IO;
 using System.Threading.Channels;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
@@ -11,10 +13,14 @@ namespace ZoomMeetingTranscriber;
 
 public partial class MainWindow : Window
 {
+    private const string ManualPauseReason = "manual pause";
+    private const string AutoPauseReason = "auto-pause";
+
     private readonly DispatcherTimer _timer = new();
     private readonly SemaphoreSlim _transcriptFileLock = new(1, 1);
     private readonly Dictionary<string, string> _lastTranscriptBySource = [];
     private readonly object _transcriptTextGate = new();
+    private readonly object _pauseGate = new();
 
     private AppSettings _settings;
     private RecordingSession? _session;
@@ -27,6 +33,9 @@ public partial class MainWindow : Window
     private Channel<AudioChunk>? _chunkChannel;
     private Task? _transcriptionWorkerTask;
     private bool _isRecording;
+    private bool _isPaused;
+    private string _pauseReason = "";
+    private DateTimeOffset _lastAudibleAt;
 
     public MainWindow()
     {
@@ -38,10 +47,16 @@ public partial class MainWindow : Window
         ChunkSecondsTextBox.Text = _settings.ChunkSeconds.ToString(CultureInfo.InvariantCulture);
         OverlapSecondsTextBox.Text = _settings.ChunkOverlapSeconds.ToString(CultureInfo.InvariantCulture);
         MicrophoneCheckBox.IsChecked = _settings.IncludeMicrophone;
+        AutoPauseCheckBox.IsChecked = _settings.AutoPauseEnabled;
+        AutoPauseSecondsTextBox.Text = _settings.AutoPauseSilenceSeconds.ToString(CultureInfo.InvariantCulture);
+        MeetingNameTextBox.Text = _settings.MeetingName;
         OutputFolderTextBox.Text = _settings.OutputFolder;
 
         _timer.Interval = TimeSpan.FromSeconds(1);
         _timer.Tick += (_, _) => UpdateElapsedStatus();
+        UpdatePauseUi();
+        UpdateCurrentFileButtons();
+        RefreshMeetingsList();
     }
 
     private async void StartButton_Click(object sender, RoutedEventArgs e)
@@ -57,6 +72,7 @@ public partial class MainWindow : Window
             ValidateSettings(_settings);
             SettingsStore.Save(_settings);
 
+            _startedAt = DateTimeOffset.Now;
             _sessionDirectory = CreateSessionDirectory(_settings.OutputFolder);
             _transcriptPath = Path.Combine(_sessionDirectory, "transcript.txt");
             _segmentsPath = Path.Combine(_sessionDirectory, "transcript-segments.jsonl");
@@ -64,9 +80,16 @@ public partial class MainWindow : Window
                 _transcriptPath,
                 $"Zoom Meeting Transcriber session started {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}{Environment.NewLine}{Environment.NewLine}");
             await File.WriteAllTextAsync(_segmentsPath, "");
+            WriteMeetingInfo("recording");
 
             TranscriptTextBox.Clear();
             LogTextBox.Clear();
+            lock (_pauseGate)
+            {
+                _isPaused = false;
+                _pauseReason = "";
+                _lastAudibleAt = DateTimeOffset.Now;
+            }
             _recordingCancellation = new CancellationTokenSource();
             _transcriber = new ParakeetTranscriber(_settings.ParakeetPythonPath, _settings.ParakeetModel);
             _transcriber.Log += AppendLog;
@@ -102,14 +125,24 @@ public partial class MainWindow : Window
                 _settings.IncludeMicrophone);
             _session.ChunkReady += Session_ChunkReady;
             _session.LevelChanged += Session_LevelChanged;
+            _session.Message += (_, message) => AppendLog(message);
             _session.Start();
+            if (_session.IncludeMicrophone != _settings.IncludeMicrophone)
+            {
+                _settings.IncludeMicrophone = _session.IncludeMicrophone;
+                MicrophoneCheckBox.IsChecked = _settings.IncludeMicrophone;
+                SettingsStore.Save(_settings);
+            }
 
             _isRecording = true;
-            _startedAt = DateTimeOffset.Now;
             _timer.Start();
             StartButton.IsEnabled = false;
+            PauseButton.IsEnabled = true;
             StopButton.IsEnabled = true;
             StatusTextBlock.Text = $"Recording to {_sessionDirectory}";
+            UpdatePauseUi();
+            UpdateCurrentFileButtons();
+            RefreshMeetingsList();
             AppendLog("Recording started. Computer audio is captured from the default Windows playback device.");
             if (_settings.IncludeMicrophone)
             {
@@ -126,6 +159,21 @@ public partial class MainWindow : Window
     private async void StopButton_Click(object sender, RoutedEventArgs e)
     {
         await StopRecordingAsync();
+    }
+
+    private void PauseButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_isRecording)
+        {
+            return;
+        }
+
+        SetRecordingPaused(!_isPaused, _isPaused ? "manual resume" : ManualPauseReason);
+    }
+
+    private void ApplySettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        ApplySettingsFromUi();
     }
 
     private void BrowsePythonButton_Click(object sender, RoutedEventArgs e)
@@ -196,6 +244,8 @@ public partial class MainWindow : Window
 
     private void Session_LevelChanged(object? sender, AudioLevelEventArgs e)
     {
+        HandleAutoPause(e);
+
         Dispatcher.BeginInvoke(() =>
         {
             var value = Math.Clamp(e.Rms * 1200, 0, 100);
@@ -258,8 +308,10 @@ public partial class MainWindow : Window
         _isRecording = false;
         _timer.Stop();
         StartButton.IsEnabled = false;
+        PauseButton.IsEnabled = false;
         StopButton.IsEnabled = false;
         StatusTextBlock.Text = "Stopping recording...";
+        SetRecordingPaused(false, "stopping");
 
         _session?.Stop();
         _session?.Dispose();
@@ -289,14 +341,19 @@ public partial class MainWindow : Window
 
         DeleteChunksFolder();
         await RunPostMeetingDiarizationAsync();
+        WriteMeetingInfo("finished");
 
         _recordingCancellation?.Dispose();
         _recordingCancellation = null;
 
         StartButton.IsEnabled = true;
+        PauseButton.IsEnabled = false;
         StopButton.IsEnabled = false;
         ComputerLevelBar.Value = 0;
         MicrophoneLevelBar.Value = 0;
+        UpdatePauseUi();
+        UpdateCurrentFileButtons();
+        RefreshMeetingsList();
 
         var finished = _sessionDirectory is null ? "Stopped." : $"Stopped. Files saved in {_sessionDirectory}";
         StatusTextBlock.Text = finished;
@@ -317,6 +374,12 @@ public partial class MainWindow : Window
             overlapSeconds = Math.Clamp(parsedOverlap, 0, Math.Max(0, chunkSeconds - 1));
         }
 
+        var autoPauseSeconds = 10.0;
+        if (double.TryParse(AutoPauseSecondsTextBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedAutoPause))
+        {
+            autoPauseSeconds = Math.Clamp(parsedAutoPause, 2, 600);
+        }
+
         return new AppSettings
         {
             ParakeetPythonPath = PythonPathTextBox.Text.Trim(),
@@ -324,6 +387,9 @@ public partial class MainWindow : Window
             ChunkSeconds = chunkSeconds,
             ChunkOverlapSeconds = overlapSeconds,
             IncludeMicrophone = MicrophoneCheckBox.IsChecked == true,
+            AutoPauseEnabled = AutoPauseCheckBox.IsChecked == true,
+            AutoPauseSilenceSeconds = autoPauseSeconds,
+            MeetingName = MeetingNameTextBox.Text.Trim(),
             OutputFolder = string.IsNullOrWhiteSpace(OutputFolderTextBox.Text) ? new AppSettings().OutputFolder : OutputFolderTextBox.Text.Trim(),
             SilenceRmsThreshold = _settings.SilenceRmsThreshold
         };
@@ -350,11 +416,165 @@ public partial class MainWindow : Window
     {
         if (!_isRecording)
         {
+            UpdateCurrentFileButtons();
             return;
         }
 
+        UpdateCurrentFileButtons();
         var elapsed = DateTimeOffset.Now - _startedAt;
+        if (_isPaused)
+        {
+            StatusTextBlock.Text = $"PAUSED ({_pauseReason}). Recording time {elapsed:hh\\:mm\\:ss}. Click Resume to continue writing audio.";
+            return;
+        }
+
         StatusTextBlock.Text = $"Recording {elapsed:hh\\:mm\\:ss} to {_sessionDirectory}";
+    }
+
+    private void ApplySettingsFromUi()
+    {
+        try
+        {
+            var updated = ReadSettingsFromUi();
+            ValidateSettings(updated);
+            SettingsStore.Save(updated);
+            _settings = updated;
+            NormalizeSettingsControls();
+
+            if (_session is not null)
+            {
+                _session.UpdateSettings(_settings.ChunkSeconds, _settings.ChunkOverlapSeconds, _settings.IncludeMicrophone);
+                if (_session.IncludeMicrophone != _settings.IncludeMicrophone)
+                {
+                    _settings.IncludeMicrophone = _session.IncludeMicrophone;
+                    MicrophoneCheckBox.IsChecked = _settings.IncludeMicrophone;
+                    SettingsStore.Save(_settings);
+                }
+
+                AppendLog(
+                    $"Applied settings: {_settings.ChunkSeconds:0.#}s chunks, {_settings.ChunkOverlapSeconds:0.#}s overlap, microphone {(_settings.IncludeMicrophone ? "on" : "off")}.");
+            }
+            else
+            {
+                AppendLog("Saved settings for the next recording.");
+            }
+
+            WriteMeetingInfo(_isRecording ? "recording" : "ready");
+            UpdateCurrentFileButtons();
+            RefreshMeetingsList();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "Could not apply settings", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void NormalizeSettingsControls()
+    {
+        ChunkSecondsTextBox.Text = _settings.ChunkSeconds.ToString(CultureInfo.InvariantCulture);
+        OverlapSecondsTextBox.Text = _settings.ChunkOverlapSeconds.ToString(CultureInfo.InvariantCulture);
+        AutoPauseSecondsTextBox.Text = _settings.AutoPauseSilenceSeconds.ToString(CultureInfo.InvariantCulture);
+        MicrophoneCheckBox.IsChecked = _settings.IncludeMicrophone;
+        AutoPauseCheckBox.IsChecked = _settings.AutoPauseEnabled;
+        MeetingNameTextBox.Text = _settings.MeetingName;
+        OutputFolderTextBox.Text = _settings.OutputFolder;
+    }
+
+    private void HandleAutoPause(AudioLevelEventArgs e)
+    {
+        if (!_isRecording || !_settings.AutoPauseEnabled)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.Now;
+        var audible = IsAudible(e);
+        bool? targetPause = null;
+        var reason = "";
+
+        lock (_pauseGate)
+        {
+            if (audible)
+            {
+                _lastAudibleAt = now;
+                if (_isPaused && string.Equals(_pauseReason, AutoPauseReason, StringComparison.OrdinalIgnoreCase))
+                {
+                    targetPause = false;
+                    reason = "audio resumed";
+                }
+            }
+            else if (!_isPaused && now - _lastAudibleAt >= TimeSpan.FromSeconds(_settings.AutoPauseSilenceSeconds))
+            {
+                targetPause = true;
+                reason = AutoPauseReason;
+            }
+        }
+
+        if (targetPause.HasValue)
+        {
+            SetRecordingPaused(targetPause.Value, reason);
+        }
+    }
+
+    private bool IsAudible(AudioLevelEventArgs e)
+    {
+        var rmsThreshold = Math.Max(0.0001, _settings.SilenceRmsThreshold);
+        return e.Rms >= rmsThreshold || e.Peak >= rmsThreshold * 10;
+    }
+
+    private void SetRecordingPaused(bool paused, string reason)
+    {
+        if (!_isRecording && !string.Equals(reason, "stopping", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var changed = false;
+        lock (_pauseGate)
+        {
+            if (_isPaused != paused)
+            {
+                _isPaused = paused;
+                changed = true;
+            }
+
+            _pauseReason = paused ? reason : "";
+            if (!paused)
+            {
+                _lastAudibleAt = DateTimeOffset.Now;
+            }
+        }
+
+        _session?.SetPaused(paused);
+
+        Dispatcher.BeginInvoke(UpdatePauseUi);
+        if (changed && !string.Equals(reason, "stopping", StringComparison.OrdinalIgnoreCase))
+        {
+            AppendLog(paused
+                ? $"Recording paused ({reason}). Audio is being monitored but not saved."
+                : "Recording resumed.");
+        }
+    }
+
+    private void UpdatePauseUi()
+    {
+        if (_isPaused)
+        {
+            PauseBanner.Visibility = Visibility.Visible;
+            PauseBannerText.Text = $"PAUSED: {_pauseReason}. Click Resume before continuing anything you want captured.";
+            PauseButton.Content = "Resume";
+            PauseButton.Background = new SolidColorBrush(Color.FromRgb(180, 35, 24));
+            PauseButton.Foreground = Brushes.White;
+            StatusTextBlock.Foreground = new SolidColorBrush(Color.FromRgb(180, 35, 24));
+        }
+        else
+        {
+            PauseBanner.Visibility = Visibility.Collapsed;
+            PauseButton.Content = "Pause";
+            PauseButton.ClearValue(Control.BackgroundProperty);
+            PauseButton.ClearValue(Control.ForegroundProperty);
+            StatusTextBlock.Foreground = new SolidColorBrush(Color.FromRgb(90, 102, 117));
+        }
     }
 
     private void AppendTranscriptLine(string line)
@@ -508,6 +728,7 @@ public partial class MainWindow : Window
             if (process.ExitCode == 0 && File.Exists(outputPath))
             {
                 AppendLog($"Diarized transcript saved to {outputPath}");
+                _ = Dispatcher.BeginInvoke(UpdateCurrentFileButtons);
             }
             else
             {
@@ -518,6 +739,222 @@ public partial class MainWindow : Window
         {
             AppendLog($"Diarization failed: {ex.Message}");
         }
+    }
+
+    private void OpenCurrentFolderButton_Click(object sender, RoutedEventArgs e) =>
+        OpenPath(_sessionDirectory);
+
+    private void OpenCurrentTranscriptButton_Click(object sender, RoutedEventArgs e) =>
+        OpenPath(_transcriptPath);
+
+    private void OpenCurrentDiarizedButton_Click(object sender, RoutedEventArgs e) =>
+        OpenPath(string.IsNullOrWhiteSpace(_sessionDirectory) ? null : Path.Combine(_sessionDirectory, "transcript-diarized.txt"));
+
+    private void OpenCurrentComputerAudioButton_Click(object sender, RoutedEventArgs e) =>
+        OpenPath(FindNewestFile(_sessionDirectory, "computer-audio*.mp3"));
+
+    private void OpenCurrentMicAudioButton_Click(object sender, RoutedEventArgs e) =>
+        OpenPath(FindNewestFile(_sessionDirectory, "microphone-audio*.mp3"));
+
+    private void RefreshMeetingsButton_Click(object sender, RoutedEventArgs e) =>
+        RefreshMeetingsList();
+
+    private void PreviousMeetingsListBox_SelectionChanged(object sender, SelectionChangedEventArgs e) =>
+        UpdateSelectedMeetingButtons();
+
+    private void OpenSelectedFolderButton_Click(object sender, RoutedEventArgs e) =>
+        OpenPath(SelectedMeeting?.DirectoryPath);
+
+    private void OpenSelectedTranscriptButton_Click(object sender, RoutedEventArgs e) =>
+        OpenPath(SelectedMeeting?.TranscriptPath);
+
+    private void OpenSelectedDiarizedButton_Click(object sender, RoutedEventArgs e) =>
+        OpenPath(SelectedMeeting?.DiarizedTranscriptPath);
+
+    private void OpenSelectedAudioButton_Click(object sender, RoutedEventArgs e) =>
+        OpenPath(SelectedMeeting?.PrimaryAudioPath);
+
+    private MeetingListItem? SelectedMeeting => PreviousMeetingsListBox.SelectedItem as MeetingListItem;
+
+    private void UpdateCurrentFileButtons()
+    {
+        var sessionExists = !string.IsNullOrWhiteSpace(_sessionDirectory) && Directory.Exists(_sessionDirectory);
+        OpenCurrentFolderButton.IsEnabled = sessionExists;
+        OpenCurrentTranscriptButton.IsEnabled = File.Exists(_transcriptPath);
+        OpenCurrentDiarizedButton.IsEnabled = File.Exists(sessionExists ? Path.Combine(_sessionDirectory!, "transcript-diarized.txt") : "");
+        OpenCurrentComputerAudioButton.IsEnabled = !string.IsNullOrWhiteSpace(FindNewestFile(_sessionDirectory, "computer-audio*.mp3"));
+        OpenCurrentMicAudioButton.IsEnabled = !string.IsNullOrWhiteSpace(FindNewestFile(_sessionDirectory, "microphone-audio*.mp3"));
+    }
+
+    private void RefreshMeetingsList()
+    {
+        var selectedPath = SelectedMeeting?.DirectoryPath;
+        var outputRoot = string.IsNullOrWhiteSpace(OutputFolderTextBox.Text) ? _settings.OutputFolder : OutputFolderTextBox.Text.Trim();
+        var meetings = new List<MeetingListItem>();
+
+        if (Directory.Exists(outputRoot))
+        {
+            foreach (var directory in Directory.EnumerateDirectories(outputRoot))
+            {
+                var item = ReadMeetingListItem(directory);
+                if (item is not null)
+                {
+                    meetings.Add(item);
+                }
+            }
+        }
+
+        PreviousMeetingsListBox.ItemsSource = meetings
+            .OrderByDescending(item => item.StartedAt)
+            .Take(100)
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(selectedPath))
+        {
+            PreviousMeetingsListBox.SelectedItem = PreviousMeetingsListBox.Items
+                .OfType<MeetingListItem>()
+                .FirstOrDefault(item => string.Equals(item.DirectoryPath, selectedPath, StringComparison.OrdinalIgnoreCase));
+        }
+
+        UpdateSelectedMeetingButtons();
+    }
+
+    private MeetingListItem? ReadMeetingListItem(string directory)
+    {
+        var transcriptPath = ExistingPath(Path.Combine(directory, "transcript.txt"));
+        var diarizedPath = ExistingPath(Path.Combine(directory, "transcript-diarized.txt"));
+        var primaryAudio = FindNewestFile(directory, "computer-audio*.mp3") ?? FindNewestFile(directory, "microphone-audio*.mp3");
+        if (transcriptPath is null && diarizedPath is null && primaryAudio is null)
+        {
+            return null;
+        }
+
+        var name = "";
+        var startedAt = Directory.GetCreationTime(directory);
+        var infoPath = Path.Combine(directory, "meeting-info.json");
+        if (File.Exists(infoPath))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(File.ReadAllText(infoPath));
+                var root = document.RootElement;
+                if (root.TryGetProperty("name", out var nameElement))
+                {
+                    name = nameElement.GetString() ?? "";
+                }
+
+                if (root.TryGetProperty("startedAt", out var startedElement) &&
+                    DateTimeOffset.TryParse(startedElement.GetString(), out var parsedStarted))
+                {
+                    startedAt = parsedStarted.LocalDateTime;
+                }
+            }
+            catch
+            {
+                // A corrupt metadata file should not hide the meeting outputs.
+            }
+        }
+        else
+        {
+            var folderName = Path.GetFileName(directory);
+            if (DateTime.TryParseExact(
+                    folderName.Length >= 19 ? folderName[..19] : folderName,
+                    "yyyy-MM-dd_HH-mm-ss",
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeLocal,
+                    out var parsedFolderTime))
+            {
+                startedAt = parsedFolderTime;
+            }
+        }
+
+        var label = string.IsNullOrWhiteSpace(name)
+            ? Path.GetFileName(directory)
+            : $"{startedAt:MMM d, h:mm tt} - {name}";
+
+        return new MeetingListItem(label, directory, startedAt, transcriptPath, diarizedPath, primaryAudio);
+    }
+
+    private void UpdateSelectedMeetingButtons()
+    {
+        var item = SelectedMeeting;
+        OpenSelectedFolderButton.IsEnabled = Directory.Exists(item?.DirectoryPath ?? "");
+        OpenSelectedTranscriptButton.IsEnabled = File.Exists(item?.TranscriptPath ?? "");
+        OpenSelectedDiarizedButton.IsEnabled = File.Exists(item?.DiarizedTranscriptPath ?? "");
+        OpenSelectedAudioButton.IsEnabled = File.Exists(item?.PrimaryAudioPath ?? "");
+    }
+
+    private void OpenPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            AppendLog("Nothing to open yet.");
+            return;
+        }
+
+        if (!File.Exists(path) && !Directory.Exists(path))
+        {
+            AppendLog($"File is not available yet: {path}");
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = path,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Could not open {path}: {ex.Message}");
+        }
+    }
+
+    private void WriteMeetingInfo(string status)
+    {
+        if (string.IsNullOrWhiteSpace(_sessionDirectory) || !Directory.Exists(_sessionDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            var info = new
+            {
+                name = _settings.MeetingName,
+                startedAt = _startedAt,
+                updatedAt = DateTimeOffset.Now,
+                status,
+                chunkSeconds = _settings.ChunkSeconds,
+                overlapSeconds = _settings.ChunkOverlapSeconds,
+                microphone = _settings.IncludeMicrophone
+            };
+            File.WriteAllText(
+                Path.Combine(_sessionDirectory, "meeting-info.json"),
+                JsonSerializer.Serialize(info, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Could not write meeting metadata: {ex.Message}");
+        }
+    }
+
+    private static string? ExistingPath(string path) =>
+        File.Exists(path) || Directory.Exists(path) ? path : null;
+
+    private static string? FindNewestFile(string? directory, string pattern)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+        {
+            return null;
+        }
+
+        return Directory
+            .EnumerateFiles(directory, pattern)
+            .OrderByDescending(File.GetLastWriteTimeUtc)
+            .FirstOrDefault();
     }
 
     private static async Task ReadProcessLinesAsync(StreamReader reader, Action<string> log)
@@ -654,5 +1091,28 @@ public partial class MainWindow : Window
         {
             // Scratch chunks are cleaned up again when the session ends.
         }
+    }
+
+    private sealed class MeetingListItem(
+        string displayName,
+        string directoryPath,
+        DateTime startedAt,
+        string? transcriptPath,
+        string? diarizedTranscriptPath,
+        string? primaryAudioPath)
+    {
+        public string DisplayName { get; } = displayName;
+
+        public string DirectoryPath { get; } = directoryPath;
+
+        public DateTime StartedAt { get; } = startedAt;
+
+        public string? TranscriptPath { get; } = transcriptPath;
+
+        public string? DiarizedTranscriptPath { get; } = diarizedTranscriptPath;
+
+        public string? PrimaryAudioPath { get; } = primaryAudioPath;
+
+        public override string ToString() => DisplayName;
     }
 }

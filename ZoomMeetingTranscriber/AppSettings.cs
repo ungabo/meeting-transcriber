@@ -5,6 +5,10 @@ namespace ZoomMeetingTranscriber;
 
 public sealed class AppSettings
 {
+    public const int CurrentSettingsVersion = 2;
+
+    public int SettingsVersion { get; set; } = CurrentSettingsVersion;
+
     public string ParakeetPythonPath { get; set; } = ParakeetRuntimeLocator.FindDefaultPython() ?? "";
 
     public string ParakeetModel { get; set; } = "nvidia/parakeet-tdt-0.6b-v3";
@@ -13,7 +17,13 @@ public sealed class AppSettings
 
     public double ChunkOverlapSeconds { get; set; } = 1.5;
 
-    public bool IncludeMicrophone { get; set; }
+    public bool IncludeMicrophone { get; set; } = true;
+
+    public bool AutoPauseEnabled { get; set; }
+
+    public double AutoPauseSilenceSeconds { get; set; } = 10;
+
+    public string MeetingName { get; set; } = "";
 
     public double SilenceRmsThreshold { get; set; } = 0.0035;
 
@@ -46,6 +56,12 @@ public static class SettingsStore
 
             var json = File.ReadAllText(SettingsPath);
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+            if (settings.SettingsVersion < AppSettings.CurrentSettingsVersion)
+            {
+                settings.IncludeMicrophone = true;
+                settings.SettingsVersion = AppSettings.CurrentSettingsVersion;
+            }
+
             if (string.IsNullOrWhiteSpace(settings.ParakeetPythonPath))
             {
                 settings.ParakeetPythonPath = ParakeetRuntimeLocator.FindDefaultPython() ?? "";
@@ -71,6 +87,11 @@ public static class SettingsStore
                 settings.ChunkOverlapSeconds = 1.5;
             }
 
+            if (settings.AutoPauseSilenceSeconds < 2)
+            {
+                settings.AutoPauseSilenceSeconds = 10;
+            }
+
             return settings;
         }
         catch
@@ -81,6 +102,7 @@ public static class SettingsStore
 
     public static void Save(AppSettings settings)
     {
+        settings.SettingsVersion = AppSettings.CurrentSettingsVersion;
         var directory = Path.GetDirectoryName(SettingsPath);
         if (!string.IsNullOrWhiteSpace(directory))
         {
