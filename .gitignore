@@ -1,0 +1,15 @@
+bin/
+obj/
+dist/
+probe/
+probe-published/
+.vs/
+*.user
+*.suo
+*.log
+*.wav
+*.mp3
+*.jsonl
+*.rttm
+__pycache__/
+*.py[cod]
