@@ -21,15 +21,42 @@ public static class ParakeetRuntimeLocator
 
         try
         {
-            return Directory
-                .EnumerateFiles(codexRoot, "python.exe", SearchOption.AllDirectories)
-                .FirstOrDefault(path =>
-                    path.Contains($"{Path.DirectorySeparatorChar}parakeet-runtime{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) &&
-                    path.Contains($"{Path.DirectorySeparatorChar}Scripts{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase));
+            foreach (var project in LocalProjectDirectories(codexRoot))
+            {
+                var candidate = Path.Combine(project, "parakeet-runtime", "Scripts", "python.exe");
+                if (IsUsable(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
         }
         catch
         {
             return null;
+        }
+    }
+
+    internal static IEnumerable<string> LocalProjectDirectories(string codexRoot)
+    {
+        var options = new EnumerationOptions
+        {
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = false,
+            AttributesToSkip = FileAttributes.ReparsePoint
+        };
+
+        foreach (var folder in Directory.EnumerateDirectories(codexRoot, "*", options))
+        {
+            yield return folder;
+            if (DateOnly.TryParseExact(Path.GetFileName(folder), "yyyy-MM-dd", out _))
+            {
+                foreach (var project in Directory.EnumerateDirectories(folder, "*", options))
+                {
+                    yield return project;
+                }
+            }
         }
     }
 

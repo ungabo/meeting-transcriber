@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.IO;
+using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
 namespace ZoomMeetingTranscriber;
@@ -7,108 +9,87 @@ public sealed class RecordingSession : IDisposable
 {
     private readonly List<AudioChunkRecorder> _recorders = [];
     private readonly object _gate = new();
+    private readonly Stopwatch _clock = new();
+    private readonly CancellationTokenSource _monitorCancellation = new();
+    private Task? _monitorTask;
+    private AudioChunkRecorder? _microphoneRecorder;
+    private MMDevice? _microphoneDevice;
+    private MicrophoneStatus? _lastMicrophoneStatus;
+    private DateTimeOffset _retryAfter;
+    private bool _stopping;
 
-    public RecordingSession(string sessionDirectory, double chunkSeconds, double chunkOverlapSeconds, bool includeMicrophone)
+    public RecordingSession(string sessionDirectory, double chunkSeconds, double chunkOverlapSeconds,
+        bool includeMicrophone, string microphoneDeviceId = "")
     {
         SessionDirectory = sessionDirectory;
         ChunkSeconds = chunkSeconds;
         ChunkOverlapSeconds = chunkOverlapSeconds;
         IncludeMicrophone = includeMicrophone;
+        MicrophoneDeviceId = microphoneDeviceId;
     }
 
     public event EventHandler<AudioChunk>? ChunkReady;
-
     public event EventHandler<AudioLevelEventArgs>? LevelChanged;
-
     public event EventHandler<string>? Message;
+    public event EventHandler<MicrophoneStatus>? MicrophoneStatusChanged;
 
     public string SessionDirectory { get; }
-
     public double ChunkSeconds { get; private set; }
-
     public double ChunkOverlapSeconds { get; private set; }
-
     public bool IncludeMicrophone { get; private set; }
-
+    public string MicrophoneDeviceId { get; private set; }
     public bool IsPaused { get; private set; }
 
     public void Start()
     {
-        Directory.CreateDirectory(SessionDirectory);
-
-        AddRecorder(new AudioChunkRecorder(
-            "Computer audio",
-            "computer",
-            () => new WasapiLoopbackCapture(),
-            SessionDirectory,
-            ChunkSeconds,
-            ChunkOverlapSeconds));
-
-        if (IncludeMicrophone && WaveIn.DeviceCount > 0)
+        lock (_gate)
         {
-            AddMicrophoneRecorder();
-        }
-        else if (IncludeMicrophone)
-        {
-            IncludeMicrophone = false;
-            Message?.Invoke(this, "Microphone capture is enabled in settings, but Windows did not report an input device.");
-        }
-
-        foreach (var recorder in _recorders.ToArray())
-        {
-            StartRecorder(recorder);
+            Directory.CreateDirectory(SessionDirectory);
+            _clock.Start();
+            var computer = new AudioChunkRecorder("Computer audio", "computer",
+                () => new WasapiLoopbackCapture(), SessionDirectory, ChunkSeconds, ChunkOverlapSeconds);
+            AddRecorder(computer);
+            computer.Start();
+            ReconcileMicrophone();
+            _monitorTask = Task.Run(MonitorMicrophoneAsync);
         }
     }
 
     public void Stop()
     {
-        foreach (var recorder in _recorders.ToArray())
+        _monitorCancellation.Cancel();
+        lock (_gate)
         {
-            recorder.Stop();
+            _stopping = true;
+            _clock.Stop();
+            foreach (var recorder in _recorders)
+            {
+                recorder.Stop();
+            }
         }
     }
 
-    public void UpdateSettings(double chunkSeconds, double chunkOverlapSeconds, bool includeMicrophone)
+    public void UpdateSettings(double chunkSeconds, double chunkOverlapSeconds, bool includeMicrophone,
+        string microphoneDeviceId = "")
     {
         lock (_gate)
         {
-            ChunkSeconds = Math.Max(5, chunkSeconds);
-            ChunkOverlapSeconds = Math.Max(0, Math.Min(chunkOverlapSeconds, Math.Max(0, ChunkSeconds - 1)));
+            if (_stopping)
+            {
+                return;
+            }
 
-            foreach (var recorder in _recorders.ToArray())
+            ChunkSeconds = Math.Max(5, chunkSeconds);
+            ChunkOverlapSeconds = Math.Clamp(chunkOverlapSeconds, 0, ChunkSeconds - 1);
+            foreach (var recorder in _recorders)
             {
                 recorder.UpdateChunkSettings(ChunkSeconds, ChunkOverlapSeconds);
             }
 
-            if (includeMicrophone && !_recorders.Any(recorder => recorder.SourceKind == "microphone"))
-            {
-                if (WaveIn.DeviceCount <= 0)
-                {
-                    IncludeMicrophone = false;
-                    Message?.Invoke(this, "Could not enable microphone because Windows did not report an input device.");
-                }
-                else
-                {
-                    IncludeMicrophone = true;
-                    var recorder = AddMicrophoneRecorder();
-                    recorder.SetPaused(IsPaused);
-                    StartRecorder(recorder);
-                }
-            }
-            else if (!includeMicrophone)
-            {
-                IncludeMicrophone = false;
-                foreach (var recorder in _recorders.Where(recorder => recorder.SourceKind == "microphone").ToArray())
-                {
-                    recorder.Stop();
-                    recorder.Dispose();
-                    _recorders.Remove(recorder);
-                }
-            }
-            else
-            {
-                IncludeMicrophone = includeMicrophone;
-            }
+            IncludeMicrophone = includeMicrophone;
+            MicrophoneDeviceId = microphoneDeviceId;
+            _retryAfter = default;
+            ReconcileMicrophone();
         }
     }
 
@@ -116,13 +97,22 @@ public sealed class RecordingSession : IDisposable
     {
         lock (_gate)
         {
-            if (IsPaused == paused)
+            if (_stopping || IsPaused == paused)
             {
                 return;
             }
 
             IsPaused = paused;
-            foreach (var recorder in _recorders.ToArray())
+            if (paused)
+            {
+                _clock.Stop();
+            }
+            else
+            {
+                _clock.Start();
+            }
+
+            foreach (var recorder in _recorders)
             {
                 recorder.SetPaused(paused);
             }
@@ -131,40 +121,119 @@ public sealed class RecordingSession : IDisposable
 
     public void Dispose()
     {
-        foreach (var recorder in _recorders.ToArray())
+        Stop();
+        _monitorTask?.GetAwaiter().GetResult();
+        lock (_gate)
         {
-            recorder.Dispose();
+            foreach (var recorder in _recorders)
+            {
+                recorder.Dispose();
+            }
+
+            _recorders.Clear();
+            _microphoneRecorder = null;
+            _microphoneDevice?.Dispose();
+            _microphoneDevice = null;
         }
-
-        _recorders.Clear();
     }
 
-    private AudioChunkRecorder AddMicrophoneRecorder()
+    private async Task MonitorMicrophoneAsync()
     {
-        var recorder = new AudioChunkRecorder(
-            "Microphone",
-            "microphone",
-            () => new WaveInEvent { WaveFormat = new WaveFormat(16000, 1) },
-            SessionDirectory,
-            ChunkSeconds,
-            ChunkOverlapSeconds);
-        AddRecorder(recorder);
-        return recorder;
-    }
-
-    private void StartRecorder(AudioChunkRecorder recorder)
-    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
         try
         {
-            recorder.Start();
+            while (await timer.WaitForNextTickAsync(_monitorCancellation.Token).ConfigureAwait(false))
+            {
+                lock (_gate)
+                {
+                    if (!_stopping)
+                    {
+                        ReconcileMicrophone();
+                    }
+                }
+            }
         }
-        catch (Exception ex) when (recorder.SourceKind == "microphone")
+        catch (OperationCanceledException)
         {
-            IncludeMicrophone = false;
-            recorder.Dispose();
-            _recorders.Remove(recorder);
-            Message?.Invoke(this, $"Microphone capture could not start: {ex.Message}");
         }
+    }
+
+    private void ReconcileMicrophone()
+    {
+        if (!IncludeMicrophone)
+        {
+            RemoveMicrophone();
+            ReportMicrophone(new("Your microphone is off", false, true));
+            return;
+        }
+
+        if (DateTimeOffset.UtcNow < _retryAfter)
+        {
+            return;
+        }
+
+        MMDevice? selectedDevice = null;
+        try
+        {
+            selectedDevice = MicrophoneDevices.Resolve(MicrophoneDeviceId);
+            if (_microphoneRecorder?.IsRunning == true && _microphoneDevice?.ID == selectedDevice.ID)
+            {
+                ReportActiveMicrophone(selectedDevice);
+                return;
+            }
+
+            RemoveMicrophone();
+            _microphoneDevice = selectedDevice;
+            selectedDevice = null;
+            var endpoint = _microphoneDevice;
+            _microphoneRecorder = new AudioChunkRecorder("You / Microphone", "microphone",
+                () => new WasapiCapture(endpoint), SessionDirectory, ChunkSeconds, ChunkOverlapSeconds, _clock.Elapsed);
+            _microphoneRecorder.SetPaused(IsPaused);
+            AddRecorder(_microphoneRecorder);
+            _microphoneRecorder.Start();
+            ReportActiveMicrophone(endpoint);
+        }
+        catch (Exception ex)
+        {
+            RemoveMicrophone();
+            _retryAfter = DateTimeOffset.UtcNow.AddSeconds(5);
+            ReportMicrophone(new($"Your microphone is unavailable; retrying. {ex.Message}", false, true));
+        }
+        finally
+        {
+            selectedDevice?.Dispose();
+        }
+    }
+
+    private void ReportActiveMicrophone(MMDevice device)
+    {
+        var muted = device.AudioEndpointVolume.Mute || device.AudioEndpointVolume.MasterVolumeLevelScalar <= 0;
+        ReportMicrophone(new($"Your microphone: {device.FriendlyName}{(muted ? " (muted in Windows)" : "")}", true, muted));
+    }
+
+    private void ReportMicrophone(MicrophoneStatus status)
+    {
+        if (status == _lastMicrophoneStatus)
+        {
+            return;
+        }
+
+        _lastMicrophoneStatus = status;
+        Message?.Invoke(this, status.Message);
+        MicrophoneStatusChanged?.Invoke(this, status);
+    }
+
+    private void RemoveMicrophone()
+    {
+        if (_microphoneRecorder is not null)
+        {
+            _microphoneRecorder.Dispose();
+            _recorders.Remove(_microphoneRecorder);
+            _microphoneRecorder = null;
+        }
+
+        _microphoneDevice?.Dispose();
+        _microphoneDevice = null;
     }
 
     private void AddRecorder(AudioChunkRecorder recorder)

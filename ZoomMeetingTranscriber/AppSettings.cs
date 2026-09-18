@@ -9,7 +9,7 @@ public sealed class AppSettings
 
     public int SettingsVersion { get; set; } = CurrentSettingsVersion;
 
-    public string ParakeetPythonPath { get; set; } = ParakeetRuntimeLocator.FindDefaultPython() ?? "";
+    public string ParakeetPythonPath { get; set; } = "";
 
     public string ParakeetModel { get; set; } = "nvidia/parakeet-tdt-0.6b-v3";
 
@@ -18,6 +18,8 @@ public sealed class AppSettings
     public double ChunkOverlapSeconds { get; set; } = 1.5;
 
     public bool IncludeMicrophone { get; set; } = true;
+
+    public string MicrophoneDeviceId { get; set; } = "";
 
     public bool AutoPauseEnabled { get; set; }
 
@@ -51,7 +53,7 @@ public static class SettingsStore
         {
             if (!File.Exists(SettingsPath))
             {
-                return new AppSettings();
+                return new AppSettings { ParakeetPythonPath = ParakeetRuntimeLocator.FindDefaultPython() ?? "" };
             }
 
             var json = File.ReadAllText(SettingsPath);

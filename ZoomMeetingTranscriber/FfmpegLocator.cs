@@ -18,13 +18,13 @@ public static class FfmpegLocator
             return besideApp;
         }
 
-        var codexFfmpeg = FindUnderCodex();
-        if (IsUsable(codexFfmpeg))
+        var onPath = FindOnPath();
+        if (IsUsable(onPath))
         {
-            return codexFfmpeg;
+            return onPath;
         }
 
-        return FindOnPath();
+        return FindUnderCodex();
     }
 
     private static string? FindUnderCodex()
@@ -38,10 +38,16 @@ public static class FfmpegLocator
 
         try
         {
-            return Directory
-                .EnumerateFiles(codexRoot, "ffmpeg.exe", SearchOption.AllDirectories)
-                .OrderByDescending(path => path.Contains($"{Path.DirectorySeparatorChar}tools{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
-                .FirstOrDefault();
+            foreach (var project in ParakeetRuntimeLocator.LocalProjectDirectories(codexRoot))
+            {
+                var candidate = Path.Combine(project, "tools", "ffmpeg.exe");
+                if (IsUsable(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
         }
         catch
         {

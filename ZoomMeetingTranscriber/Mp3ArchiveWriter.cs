@@ -116,9 +116,8 @@ public sealed class Mp3ArchiveWriter : IDisposable
     {
         try
         {
-            while (!process.StandardError.EndOfStream)
+            while (await process.StandardError.ReadLineAsync().ConfigureAwait(false) is not null)
             {
-                await process.StandardError.ReadLineAsync().ConfigureAwait(false);
             }
         }
         catch

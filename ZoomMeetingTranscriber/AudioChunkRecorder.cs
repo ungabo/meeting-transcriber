@@ -10,6 +10,7 @@ public sealed class AudioChunkRecorder : IDisposable
     private readonly Func<IWaveIn> _captureFactory;
     private readonly string _sessionDirectory;
     private readonly string _filePrefix;
+    private readonly TimeSpan _startOffset;
     private readonly object _gate = new();
 
     private double _chunkSeconds;
@@ -28,6 +29,7 @@ public sealed class AudioChunkRecorder : IDisposable
     private int _chunkIndex;
     private bool _isStopping;
     private bool _isPaused;
+    private volatile bool _isRunning;
     private byte[] _overlapBuffer = [];
     private int _overlapBufferBytes;
 
@@ -37,13 +39,15 @@ public sealed class AudioChunkRecorder : IDisposable
         Func<IWaveIn> captureFactory,
         string sessionDirectory,
         double chunkSeconds,
-        double overlapSeconds)
+        double overlapSeconds,
+        TimeSpan startOffset = default)
     {
         _sourceName = sourceName;
         _sourceKind = sourceKind;
         _captureFactory = captureFactory;
         _sessionDirectory = sessionDirectory;
         _filePrefix = $"{_sourceKind}-{Guid.NewGuid():N}";
+        _startOffset = startOffset;
         _chunkSeconds = Math.Max(5, chunkSeconds);
         _overlapSeconds = Math.Max(0, Math.Min(overlapSeconds, Math.Max(0, _chunkSeconds - 1)));
     }
@@ -53,6 +57,8 @@ public sealed class AudioChunkRecorder : IDisposable
     public event EventHandler<AudioLevelEventArgs>? LevelChanged;
 
     public string SourceKind => _sourceKind;
+
+    public bool IsRunning => _isRunning;
 
     public void Start()
     {
@@ -74,7 +80,16 @@ public sealed class AudioChunkRecorder : IDisposable
             var archivePath = CreateUniqueArchivePath();
             _archiveWriter = new Mp3ArchiveWriter(ffmpegPath, archivePath, _capture.WaveFormat);
             StartNextChunk();
-            _capture.StartRecording();
+            _isRunning = true;
+            try
+            {
+                _capture.StartRecording();
+            }
+            catch
+            {
+                _isRunning = false;
+                throw;
+            }
         }
     }
 
@@ -98,7 +113,7 @@ public sealed class AudioChunkRecorder : IDisposable
         }
         catch
         {
-            FinishRecording();
+            // Dispose still joins the capture thread before finalizing files.
         }
     }
 
@@ -151,6 +166,15 @@ public sealed class AudioChunkRecorder : IDisposable
     public void Dispose()
     {
         Stop();
+        IWaveIn? capture;
+        lock (_gate)
+        {
+            capture = _capture;
+        }
+
+        // WASAPI joins its capture thread on dispose; that thread needs _gate to drain audio.
+        capture?.Dispose();
+        _isRunning = false;
         FinishRecording();
     }
 
@@ -236,7 +260,7 @@ public sealed class AudioChunkRecorder : IDisposable
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
     {
-        FinishRecording();
+        _isRunning = false;
     }
 
     private void StartNextChunk()
@@ -279,7 +303,7 @@ public sealed class AudioChunkRecorder : IDisposable
         _chunkWriter = null;
 
         var duration = BytesToDuration(_bytesWrittenInChunk, _capture.WaveFormat);
-        var start = BytesToDuration(_chunkStartByteOffset, _capture.WaveFormat);
+        var start = _startOffset + BytesToDuration(_chunkStartByteOffset, _capture.WaveFormat);
         var rms = _chunkSampleCount == 0 ? 0 : Math.Sqrt(_chunkSumSquares / _chunkSampleCount);
         var path = _currentChunkPath;
 
@@ -288,7 +312,7 @@ public sealed class AudioChunkRecorder : IDisposable
             ChunkReady?.Invoke(
                 this,
                 new AudioChunk(
-                    $"{_sourceKind}-{_chunkIndex:0000}",
+                    $"{_filePrefix}-{_chunkIndex:0000}",
                     _sourceName,
                     _sourceKind,
                     path,
@@ -313,6 +337,10 @@ public sealed class AudioChunkRecorder : IDisposable
             {
                 FinishCurrentChunk();
             }
+            else
+            {
+                DiscardCurrentChunk();
+            }
 
             _archiveWriter?.Dispose();
             _archiveWriter = null;
@@ -321,7 +349,6 @@ public sealed class AudioChunkRecorder : IDisposable
             {
                 _capture.DataAvailable -= OnDataAvailable;
                 _capture.RecordingStopped -= OnRecordingStopped;
-                _capture.Dispose();
                 _capture = null;
             }
         }

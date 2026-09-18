@@ -67,6 +67,9 @@ public sealed class ParakeetTranscriber : IAsyncDisposable
             startInfo.ArgumentList.Add(_modelName);
             startInfo.Environment["PYTHONUNBUFFERED"] = "1";
             startInfo.Environment["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True";
+            startInfo.Environment["OMP_NUM_THREADS"] = "4";
+            startInfo.Environment["MKL_NUM_THREADS"] = "4";
+            startInfo.Environment["OPENBLAS_NUM_THREADS"] = "4";
 
             var cacheRoot = ParakeetRuntimeLocator.ModelCacheRootForPython(_pythonPath);
             if (!string.IsNullOrWhiteSpace(cacheRoot))
@@ -192,9 +195,8 @@ public sealed class ParakeetTranscriber : IAsyncDisposable
     {
         try
         {
-            while (!process.StandardOutput.EndOfStream)
+            while (await process.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
-                var line = await process.StandardOutput.ReadLineAsync().ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(line))
                 {
                     continue;
@@ -213,9 +215,8 @@ public sealed class ParakeetTranscriber : IAsyncDisposable
     {
         try
         {
-            while (!process.StandardError.EndOfStream)
+            while (await process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
-                var line = await process.StandardError.ReadLineAsync().ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(line))
                 {
                     Log?.Invoke(line);

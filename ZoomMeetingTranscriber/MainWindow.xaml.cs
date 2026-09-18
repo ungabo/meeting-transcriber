@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Threading.Channels;
@@ -21,8 +22,12 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, string> _lastTranscriptBySource = [];
     private readonly object _transcriptTextGate = new();
     private readonly object _pauseGate = new();
+    private readonly ConcurrentQueue<string> _logMessages = new();
+    private readonly Stopwatch _processingClock = new();
 
     private AppSettings _settings;
+    private string _sessionPythonPath = "";
+    private string _sessionModel = "";
     private RecordingSession? _session;
     private ParakeetTranscriber? _transcriber;
     private CancellationTokenSource? _recordingCancellation;
@@ -36,6 +41,75 @@ public partial class MainWindow : Window
     private bool _isPaused;
     private string _pauseReason = "";
     private DateTimeOffset _lastAudibleAt;
+    private bool _isStarting;
+    private bool _isFinishing;
+    private bool _processingExistingMeeting;
+    private Task? _stopTask;
+    private string _processingStage = "";
+    private AudioLevelEventArgs? _latestComputerLevel;
+    private AudioLevelEventArgs? _latestMicrophoneLevel;
+    private Task _pauseChangeTask = Task.CompletedTask;
+    private int _historyRefreshVersion;
+    private DateTimeOffset _lastFileRefresh;
+    private int _chunkCount;
+    private int _processedChunkCount;
+
+    private void RefreshMicrophones(string selectedId)
+    {
+        IReadOnlyList<MicrophoneDeviceChoice> choices;
+        try
+        {
+            choices = MicrophoneDevices.List();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Could not list microphones: {ex.Message}");
+            choices = [new("", "Automatic - Windows communications microphone")];
+        }
+
+        if (!choices.Any(choice => choice.Id == selectedId))
+        {
+            choices = choices.Append(new MicrophoneDeviceChoice(selectedId, "Selected microphone (currently disconnected)")).ToList();
+        }
+
+        MicrophoneDeviceComboBox.ItemsSource = choices;
+        MicrophoneDeviceComboBox.SelectedValue = selectedId;
+    }
+
+    private void RefreshMicrophonesButton_Click(object sender, RoutedEventArgs e) =>
+        RefreshMicrophones((MicrophoneDeviceComboBox.SelectedItem as MicrophoneDeviceChoice)?.Id ?? _settings.MicrophoneDeviceId);
+
+    private void ShowMicrophoneStatus(MicrophoneStatus status)
+    {
+        MicrophoneStatusTextBlock.Text = status.Message;
+        MicrophoneStatusTextBlock.Foreground = status.NeedsAttention ? Brushes.Firebrick : Brushes.DarkGreen;
+        if (!status.IsCapturing)
+        {
+            MicrophoneLevelBar.Value = 0;
+            Volatile.Write(ref _latestMicrophoneLevel, null);
+        }
+    }
+
+    private void UpdateAudioLevels()
+    {
+        var computer = Interlocked.Exchange(ref _latestComputerLevel, null);
+        var microphone = Interlocked.Exchange(ref _latestMicrophoneLevel, null);
+        if (computer is not null)
+        {
+            ComputerLevelBar.Value = Math.Clamp(computer.Rms * 1200, 0, 100);
+        }
+        if (microphone is not null)
+        {
+            MicrophoneLevelBar.Value = Math.Clamp(microphone.Rms * 1200, 0, 100);
+        }
+
+        var audible = new[] { computer, microphone }.FirstOrDefault(level => level is not null && IsAudible(level));
+        var observed = audible ?? computer ?? microphone;
+        if (observed is not null)
+        {
+            HandleAutoPause(observed);
+        }
+    }
 
     public MainWindow()
     {
@@ -47,13 +121,33 @@ public partial class MainWindow : Window
         ChunkSecondsTextBox.Text = _settings.ChunkSeconds.ToString(CultureInfo.InvariantCulture);
         OverlapSecondsTextBox.Text = _settings.ChunkOverlapSeconds.ToString(CultureInfo.InvariantCulture);
         MicrophoneCheckBox.IsChecked = _settings.IncludeMicrophone;
+        RefreshMicrophones(_settings.MicrophoneDeviceId);
         AutoPauseCheckBox.IsChecked = _settings.AutoPauseEnabled;
         AutoPauseSecondsTextBox.Text = _settings.AutoPauseSilenceSeconds.ToString(CultureInfo.InvariantCulture);
         MeetingNameTextBox.Text = _settings.MeetingName;
         OutputFolderTextBox.Text = _settings.OutputFolder;
 
-        _timer.Interval = TimeSpan.FromSeconds(1);
-        _timer.Tick += (_, _) => UpdateElapsedStatus();
+        _timer.Interval = TimeSpan.FromMilliseconds(250);
+        _timer.Tick += (_, _) =>
+        {
+            DrainLogMessages();
+            UpdateAudioLevels();
+            UpdateElapsedStatus();
+            if (_isFinishing)
+            {
+                ProcessingTextBlock.Text = $"{_processingStage} ({_processingClock.Elapsed:mm\\:ss})";
+                if (_processingStage == "Finishing live transcript chunks")
+                {
+                    var total = Volatile.Read(ref _chunkCount);
+                    var completed = Volatile.Read(ref _processedChunkCount);
+                    ProcessingProgressBar.IsIndeterminate = false;
+                    ProcessingProgressBar.Maximum = Math.Max(1, total);
+                    ProcessingProgressBar.Value = completed;
+                    ProcessingTextBlock.Text += $" - {completed}/{total} chunks";
+                }
+            }
+        };
+        _timer.Start();
         UpdatePauseUi();
         UpdateCurrentFileButtons();
         RefreshMeetingsList();
@@ -61,16 +155,22 @@ public partial class MainWindow : Window
 
     private async void StartButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_isRecording)
+        if (_isRecording || _isStarting || _isFinishing)
         {
             return;
         }
 
+        _isStarting = true;
+        _stopTask = null;
+        StartButton.IsEnabled = false;
+        ApplySettingsButton.IsEnabled = false;
         try
         {
             _settings = ReadSettingsFromUi();
             ValidateSettings(_settings);
             SettingsStore.Save(_settings);
+            _sessionPythonPath = _settings.ParakeetPythonPath;
+            _sessionModel = _settings.ParakeetModel;
 
             _startedAt = DateTimeOffset.Now;
             _sessionDirectory = CreateSessionDirectory(_settings.OutputFolder);
@@ -84,6 +184,10 @@ public partial class MainWindow : Window
 
             TranscriptTextBox.Clear();
             LogTextBox.Clear();
+            _chunkCount = 0;
+            _processedChunkCount = 0;
+            Volatile.Write(ref _latestComputerLevel, null);
+            Volatile.Write(ref _latestMicrophoneLevel, null);
             lock (_pauseGate)
             {
                 _isPaused = false;
@@ -93,12 +197,17 @@ public partial class MainWindow : Window
             _recordingCancellation = new CancellationTokenSource();
             _transcriber = new ParakeetTranscriber(_settings.ParakeetPythonPath, _settings.ParakeetModel);
             _transcriber.Log += AppendLog;
+            var transcriber = _transcriber;
+            var recordingToken = _recordingCancellation.Token;
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await _transcriber.StartAsync(_recordingCancellation.Token).ConfigureAwait(false);
+                    await transcriber.StartAsync(recordingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
                 }
                 catch (Exception ex)
                 {
@@ -122,17 +231,17 @@ public partial class MainWindow : Window
                 _sessionDirectory,
                 _settings.ChunkSeconds,
                 _settings.ChunkOverlapSeconds,
-                _settings.IncludeMicrophone);
+                _settings.IncludeMicrophone,
+                _settings.MicrophoneDeviceId);
             _session.ChunkReady += Session_ChunkReady;
             _session.LevelChanged += Session_LevelChanged;
             _session.Message += (_, message) => AppendLog(message);
-            _session.Start();
-            if (_session.IncludeMicrophone != _settings.IncludeMicrophone)
-            {
-                _settings.IncludeMicrophone = _session.IncludeMicrophone;
-                MicrophoneCheckBox.IsChecked = _settings.IncludeMicrophone;
-                SettingsStore.Save(_settings);
-            }
+            _session.MicrophoneStatusChanged += (source, status) =>
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (ReferenceEquals(source, _session)) ShowMicrophoneStatus(status);
+                });
+            await Task.Run(_session.Start);
 
             _isRecording = true;
             _timer.Start();
@@ -154,6 +263,12 @@ public partial class MainWindow : Window
             await StopRecordingAsync();
             MessageBox.Show(this, ex.Message, "Could not start recording", MessageBoxButton.OK, MessageBoxImage.Error);
         }
+        finally
+        {
+            _isStarting = false;
+            ApplySettingsButton.IsEnabled = !_isFinishing;
+            StartButton.IsEnabled = !_isRecording && !_isFinishing;
+        }
     }
 
     private async void StopButton_Click(object sender, RoutedEventArgs e)
@@ -171,9 +286,9 @@ public partial class MainWindow : Window
         SetRecordingPaused(!_isPaused, _isPaused ? "manual resume" : ManualPauseReason);
     }
 
-    private void ApplySettingsButton_Click(object sender, RoutedEventArgs e)
+    private async void ApplySettingsButton_Click(object sender, RoutedEventArgs e)
     {
-        ApplySettingsFromUi();
+        await ApplySettingsFromUiAsync();
     }
 
     private void BrowsePythonButton_Click(object sender, RoutedEventArgs e)
@@ -193,12 +308,17 @@ public partial class MainWindow : Window
 
     private async void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        if (!_isRecording)
+        if (!_isRecording && !_isFinishing && !_isStarting)
         {
             return;
         }
 
         e.Cancel = true;
+        if (_isStarting)
+        {
+            return;
+        }
+        _recordingCancellation?.Cancel();
         await StopRecordingAsync();
         Close();
     }
@@ -219,6 +339,7 @@ public partial class MainWindow : Window
             TryDeleteFile(chunk.FilePath);
             return;
         }
+        Interlocked.Increment(ref _chunkCount);
     }
 
     private async Task ProcessChunkQueueAsync()
@@ -234,6 +355,7 @@ public partial class MainWindow : Window
             await foreach (var chunk in channel.Reader.ReadAllAsync().ConfigureAwait(false))
             {
                 await HandleChunkAsync(chunk).ConfigureAwait(false);
+                Interlocked.Increment(ref _processedChunkCount);
             }
         }
         catch (Exception ex)
@@ -244,20 +366,14 @@ public partial class MainWindow : Window
 
     private void Session_LevelChanged(object? sender, AudioLevelEventArgs e)
     {
-        HandleAutoPause(e);
-
-        Dispatcher.BeginInvoke(() =>
+        if (e.SourceKind == "computer")
         {
-            var value = Math.Clamp(e.Rms * 1200, 0, 100);
-            if (e.SourceKind == "computer")
-            {
-                ComputerLevelBar.Value = value;
-            }
-            else if (e.SourceKind == "microphone")
-            {
-                MicrophoneLevelBar.Value = value;
-            }
-        });
+            Volatile.Write(ref _latestComputerLevel, e);
+        }
+        else if (e.SourceKind == "microphone")
+        {
+            Volatile.Write(ref _latestMicrophoneLevel, e);
+        }
     }
 
     private async Task HandleChunkAsync(AudioChunk chunk)
@@ -298,66 +414,114 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task StopRecordingAsync()
+    private Task StopRecordingAsync()
     {
-        if (!_isRecording && _session is null && _transcriber is null)
+        if (_stopTask is not null)
         {
-            return;
+            return _stopTask;
         }
 
+        if (!_isRecording && _session is null && _transcriber is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        _stopTask = FinishRecordingAsync();
+        return _stopTask;
+    }
+
+    private async Task FinishRecordingAsync()
+    {
         _isRecording = false;
-        _timer.Stop();
+        _isFinishing = true;
         StartButton.IsEnabled = false;
         PauseButton.IsEnabled = false;
         StopButton.IsEnabled = false;
-        StatusTextBlock.Text = "Stopping recording...";
-        SetRecordingPaused(false, "stopping");
-
-        _session?.Stop();
-        _session?.Dispose();
-        _session = null;
-
-        _chunkChannel?.Writer.TryComplete();
-        if (_transcriptionWorkerTask is not null)
+        ApplySettingsButton.IsEnabled = false;
+        ProcessingPanel.Visibility = Visibility.Visible;
+        UpdateSelectedMeetingButtons();
+        ProcessingProgressBar.IsIndeterminate = true;
+        CancelProcessingButton.IsEnabled = true;
+        _processingClock.Restart();
+        SetProcessingStage("Saving final audio");
+        lock (_pauseGate)
         {
-            StatusTextBlock.Text = "Finishing queued transcription chunks...";
-            try
-            {
-                await _transcriptionWorkerTask.ConfigureAwait(true);
-            }
-            catch
-            {
-                // Individual chunk failures are logged by HandleChunkAsync.
-            }
+            _isPaused = false;
+            _pauseReason = "";
         }
-        _chunkChannel = null;
-        _transcriptionWorkerTask = null;
-
-        if (_transcriber is not null)
-        {
-            await _transcriber.DisposeAsync();
-            _transcriber = null;
-        }
-
-        DeleteChunksFolder();
-        await RunPostMeetingDiarizationAsync();
-        WriteMeetingInfo("finished");
-
-        _recordingCancellation?.Dispose();
-        _recordingCancellation = null;
-
-        StartButton.IsEnabled = true;
-        PauseButton.IsEnabled = false;
-        StopButton.IsEnabled = false;
-        ComputerLevelBar.Value = 0;
-        MicrophoneLevelBar.Value = 0;
         UpdatePauseUi();
-        UpdateCurrentFileButtons();
-        RefreshMeetingsList();
 
-        var finished = _sessionDirectory is null ? "Stopped." : $"Stopped. Files saved in {_sessionDirectory}";
-        StatusTextBlock.Text = finished;
-        AppendLog(finished);
+        try
+        {
+            await _pauseChangeTask;
+            var session = _session;
+            await Task.Run(() => session?.Dispose());
+            _session = null;
+            UpdateCurrentFileButtons();
+
+            _chunkChannel?.Writer.TryComplete();
+            SetProcessingStage("Finishing live transcript chunks");
+            if (_transcriptionWorkerTask is not null)
+            {
+                await _transcriptionWorkerTask;
+            }
+            _chunkChannel = null;
+            _transcriptionWorkerTask = null;
+
+            if (_transcriber is not null)
+            {
+                await _transcriber.DisposeAsync();
+                _transcriber = null;
+            }
+
+            await Task.Run(DeleteChunksFolder);
+            if (_recordingCancellation?.IsCancellationRequested != true)
+            {
+                await RunPostMeetingDiarizationAsync();
+            }
+            if (!_processingExistingMeeting)
+            {
+                WriteMeetingInfo(_recordingCancellation?.IsCancellationRequested == true ? "processing-cancelled" : "finished");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Finishing meeting failed: {ex.Message}. Saved audio and transcript remain in the session folder.");
+        }
+        finally
+        {
+            _recordingCancellation?.Dispose();
+            _recordingCancellation = null;
+            _isFinishing = false;
+            _processingClock.Stop();
+            ProcessingPanel.Visibility = Visibility.Collapsed;
+            ApplySettingsButton.IsEnabled = true;
+            StartButton.IsEnabled = true;
+            ComputerLevelBar.Value = 0;
+            MicrophoneLevelBar.Value = 0;
+            MicrophoneStatusTextBlock.Text = "Recording stopped";
+            MicrophoneStatusTextBlock.Foreground = Brushes.DimGray;
+            UpdateCurrentFileButtons();
+            RefreshMeetingsList();
+            var finished = _sessionDirectory is null ? "Stopped." : $"Stopped. Files saved in {_sessionDirectory}";
+            StatusTextBlock.Text = finished;
+            AppendLog(finished);
+        }
+    }
+
+    private void SetProcessingStage(string stage)
+    {
+        _processingStage = stage;
+        ProcessingProgressBar.IsIndeterminate = true;
+        StatusTextBlock.Text = stage;
+        ProcessingTextBlock.Text = $"{stage} ({_processingClock.Elapsed:mm\\:ss})";
+    }
+
+    private void CancelProcessingButton_Click(object sender, RoutedEventArgs e)
+    {
+        _recordingCancellation?.Cancel();
+        CancelProcessingButton.IsEnabled = false;
+        SetProcessingStage("Cancelling processing; saved audio and transcript are retained");
     }
 
     private AppSettings ReadSettingsFromUi()
@@ -387,6 +551,7 @@ public partial class MainWindow : Window
             ChunkSeconds = chunkSeconds,
             ChunkOverlapSeconds = overlapSeconds,
             IncludeMicrophone = MicrophoneCheckBox.IsChecked == true,
+            MicrophoneDeviceId = (MicrophoneDeviceComboBox.SelectedItem as MicrophoneDeviceChoice)?.Id ?? "",
             AutoPauseEnabled = AutoPauseCheckBox.IsChecked == true,
             AutoPauseSilenceSeconds = autoPauseSeconds,
             MeetingName = MeetingNameTextBox.Text.Trim(),
@@ -431,8 +596,9 @@ public partial class MainWindow : Window
         StatusTextBlock.Text = $"Recording {elapsed:hh\\:mm\\:ss} to {_sessionDirectory}";
     }
 
-    private void ApplySettingsFromUi()
+    private async Task ApplySettingsFromUiAsync()
     {
+        ApplySettingsButton.IsEnabled = false;
         try
         {
             var updated = ReadSettingsFromUi();
@@ -443,13 +609,9 @@ public partial class MainWindow : Window
 
             if (_session is not null)
             {
-                _session.UpdateSettings(_settings.ChunkSeconds, _settings.ChunkOverlapSeconds, _settings.IncludeMicrophone);
-                if (_session.IncludeMicrophone != _settings.IncludeMicrophone)
-                {
-                    _settings.IncludeMicrophone = _session.IncludeMicrophone;
-                    MicrophoneCheckBox.IsChecked = _settings.IncludeMicrophone;
-                    SettingsStore.Save(_settings);
-                }
+                var session = _session;
+                await Task.Run(() => session.UpdateSettings(updated.ChunkSeconds, updated.ChunkOverlapSeconds,
+                    updated.IncludeMicrophone, updated.MicrophoneDeviceId));
 
                 AppendLog(
                     $"Applied settings: {_settings.ChunkSeconds:0.#}s chunks, {_settings.ChunkOverlapSeconds:0.#}s overlap, microphone {(_settings.IncludeMicrophone ? "on" : "off")}.");
@@ -466,6 +628,10 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             MessageBox.Show(this, ex.Message, "Could not apply settings", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            ApplySettingsButton.IsEnabled = !_isFinishing;
         }
     }
 
@@ -545,7 +711,13 @@ public partial class MainWindow : Window
             }
         }
 
-        _session?.SetPaused(paused);
+        var session = _session;
+        var previousChange = _pauseChangeTask;
+        _pauseChangeTask = Task.Run(async () =>
+        {
+            await previousChange.ConfigureAwait(false);
+            session?.SetPaused(paused);
+        });
 
         Dispatcher.BeginInvoke(UpdatePauseUi);
         if (changed && !string.Equals(reason, "stopping", StringComparison.OrdinalIgnoreCase))
@@ -666,7 +838,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var ffmpegPath = FfmpegLocator.FindFfmpeg();
+        var ffmpegPath = await Task.Run(FfmpegLocator.FindFfmpeg);
         if (string.IsNullOrWhiteSpace(ffmpegPath))
         {
             AppendLog("Skipped diarization because ffmpeg.exe was not found.");
@@ -675,12 +847,12 @@ public partial class MainWindow : Window
 
         var outputPath = Path.Combine(_sessionDirectory, "transcript-diarized.txt");
         var workDir = Path.Combine(_sessionDirectory, "diarization-work");
-        StatusTextBlock.Text = "Running post-meeting speaker diarization...";
+        SetProcessingStage("Preparing local speaker diarization");
         AppendLog("Running local NeMo speaker diarization. This may take a minute after longer meetings.");
 
         var startInfo = new ProcessStartInfo
         {
-            FileName = _settings.ParakeetPythonPath,
+            FileName = _sessionPythonPath,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -701,13 +873,13 @@ public partial class MainWindow : Window
         startInfo.ArgumentList.Add("--ffmpeg");
         startInfo.ArgumentList.Add(ffmpegPath);
         startInfo.ArgumentList.Add("--parakeet-model");
-        startInfo.ArgumentList.Add(_settings.ParakeetModel);
+        startInfo.ArgumentList.Add(_sessionModel);
         startInfo.ArgumentList.Add("--asr-chunk-seconds");
         startInfo.ArgumentList.Add(Math.Max(30, _settings.ChunkSeconds).ToString(CultureInfo.InvariantCulture));
         startInfo.ArgumentList.Add("--max-speakers");
         startInfo.ArgumentList.Add("8");
 
-        var cacheRoot = ParakeetRuntimeLocator.ModelCacheRootForPython(_settings.ParakeetPythonPath);
+        var cacheRoot = ParakeetRuntimeLocator.ModelCacheRootForPython(_sessionPythonPath);
         if (!string.IsNullOrWhiteSpace(cacheRoot))
         {
             Directory.CreateDirectory(cacheRoot);
@@ -716,13 +888,39 @@ public partial class MainWindow : Window
         }
         startInfo.Environment["PYTHONUNBUFFERED"] = "1";
         startInfo.Environment["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True";
+        startInfo.Environment["OMP_NUM_THREADS"] = "4";
+        startInfo.Environment["MKL_NUM_THREADS"] = "4";
+        startInfo.Environment["OPENBLAS_NUM_THREADS"] = "4";
 
+        var cancellationToken = _recordingCancellation?.Token ?? CancellationToken.None;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start diarization process.");
-            var stdoutTask = ReadProcessLinesAsync(process.StandardOutput, AppendLog);
+            process.PriorityClass = ProcessPriorityClass.BelowNormal;
+            var stdoutTask = ReadProcessLinesAsync(process.StandardOutput, HandleDiarizationOutput);
             var stderrTask = ReadProcessLinesAsync(process.StandardError, AppendLog);
-            await process.WaitForExitAsync().ConfigureAwait(false);
+            try
+            {
+                await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                await process.WaitForExitAsync().ConfigureAwait(false);
+                await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+                await Task.Run(() =>
+                {
+                    if (Directory.Exists(workDir))
+                    {
+                        Directory.Delete(workDir, recursive: true);
+                    }
+                }).ConfigureAwait(false);
+                throw;
+            }
             await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
 
             if (process.ExitCode == 0 && File.Exists(outputPath))
@@ -735,10 +933,43 @@ public partial class MainWindow : Window
                 AppendLog($"Diarization finished with exit code {process.ExitCode}.");
             }
         }
+        catch (OperationCanceledException)
+        {
+            AppendLog("Speaker diarization cancelled. Meeting audio and the live transcript are saved.");
+        }
         catch (Exception ex)
         {
             AppendLog($"Diarization failed: {ex.Message}");
         }
+    }
+
+    private void HandleDiarizationOutput(string line)
+    {
+        const string prefix = "MEETING_PROGRESS ";
+        if (!line.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            AppendLog(line);
+            return;
+        }
+
+        string stage;
+        try
+        {
+            using var document = JsonDocument.Parse(line[prefix.Length..]);
+            stage = document.RootElement.GetProperty("stage").GetString() ?? "Speaker diarization";
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            AppendLog(line);
+            return;
+        }
+        _ = Dispatcher.BeginInvoke(() =>
+        {
+            if (_isFinishing && _recordingCancellation?.IsCancellationRequested != true)
+            {
+                SetProcessingStage(stage);
+            }
+        });
     }
 
     private void OpenCurrentFolderButton_Click(object sender, RoutedEventArgs e) =>
@@ -774,10 +1005,41 @@ public partial class MainWindow : Window
     private void OpenSelectedAudioButton_Click(object sender, RoutedEventArgs e) =>
         OpenPath(SelectedMeeting?.PrimaryAudioPath);
 
+    private async void ProcessSelectedMeetingButton_Click(object sender, RoutedEventArgs e)
+    {
+        var item = SelectedMeeting;
+        if (item is null || _isRecording || _isStarting || _isFinishing)
+        {
+            return;
+        }
+
+        _processingExistingMeeting = true;
+        _sessionPythonPath = _settings.ParakeetPythonPath;
+        _sessionModel = _settings.ParakeetModel;
+        _sessionDirectory = item.DirectoryPath;
+        _transcriptPath = item.TranscriptPath;
+        _segmentsPath = Path.Combine(item.DirectoryPath, "transcript-segments.jsonl");
+        _recordingCancellation = new CancellationTokenSource();
+        _stopTask = FinishRecordingAsync();
+        try
+        {
+            await _stopTask;
+        }
+        finally
+        {
+            _processingExistingMeeting = false;
+        }
+    }
+
     private MeetingListItem? SelectedMeeting => PreviousMeetingsListBox.SelectedItem as MeetingListItem;
 
     private void UpdateCurrentFileButtons()
     {
+        if (DateTimeOffset.Now - _lastFileRefresh < TimeSpan.FromSeconds(1))
+        {
+            return;
+        }
+        _lastFileRefresh = DateTimeOffset.Now;
         var sessionExists = !string.IsNullOrWhiteSpace(_sessionDirectory) && Directory.Exists(_sessionDirectory);
         OpenCurrentFolderButton.IsEnabled = sessionExists;
         OpenCurrentTranscriptButton.IsEnabled = File.Exists(_transcriptPath);
@@ -786,37 +1048,51 @@ public partial class MainWindow : Window
         OpenCurrentMicAudioButton.IsEnabled = !string.IsNullOrWhiteSpace(FindNewestFile(_sessionDirectory, "microphone-audio*.mp3"));
     }
 
-    private void RefreshMeetingsList()
+    private async void RefreshMeetingsList()
     {
+        var version = ++_historyRefreshVersion;
         var selectedPath = SelectedMeeting?.DirectoryPath;
         var outputRoot = string.IsNullOrWhiteSpace(OutputFolderTextBox.Text) ? _settings.OutputFolder : OutputFolderTextBox.Text.Trim();
         var meetings = new List<MeetingListItem>();
 
-        if (Directory.Exists(outputRoot))
+        try
         {
-            foreach (var directory in Directory.EnumerateDirectories(outputRoot))
+            meetings = await Task.Run(() =>
             {
-                var item = ReadMeetingListItem(directory);
-                if (item is not null)
+                if (!Directory.Exists(outputRoot))
                 {
-                    meetings.Add(item);
+                    return new List<MeetingListItem>();
                 }
-            }
+
+                return Directory.EnumerateDirectories(outputRoot)
+                    .Select(ReadMeetingListItem)
+                    .OfType<MeetingListItem>()
+                    .OrderByDescending(item => item.StartedAt)
+                    .Take(100)
+                    .ToList();
+            });
         }
-
-        PreviousMeetingsListBox.ItemsSource = meetings
-            .OrderByDescending(item => item.StartedAt)
-            .Take(100)
-            .ToList();
-
-        if (!string.IsNullOrWhiteSpace(selectedPath))
+        catch (Exception ex)
         {
-            PreviousMeetingsListBox.SelectedItem = PreviousMeetingsListBox.Items
-                .OfType<MeetingListItem>()
-                .FirstOrDefault(item => string.Equals(item.DirectoryPath, selectedPath, StringComparison.OrdinalIgnoreCase));
+            AppendLog($"Could not refresh meeting history: {ex.Message}");
+            return;
         }
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (version != _historyRefreshVersion)
+            {
+                return;
+            }
 
-        UpdateSelectedMeetingButtons();
+            PreviousMeetingsListBox.ItemsSource = meetings;
+            if (!string.IsNullOrWhiteSpace(selectedPath))
+            {
+                PreviousMeetingsListBox.SelectedItem = PreviousMeetingsListBox.Items
+                    .OfType<MeetingListItem>()
+                    .FirstOrDefault(item => string.Equals(item.DirectoryPath, selectedPath, StringComparison.OrdinalIgnoreCase));
+            }
+            UpdateSelectedMeetingButtons();
+        });
     }
 
     private MeetingListItem? ReadMeetingListItem(string directory)
@@ -882,6 +1158,8 @@ public partial class MainWindow : Window
         OpenSelectedTranscriptButton.IsEnabled = File.Exists(item?.TranscriptPath ?? "");
         OpenSelectedDiarizedButton.IsEnabled = File.Exists(item?.DiarizedTranscriptPath ?? "");
         OpenSelectedAudioButton.IsEnabled = File.Exists(item?.PrimaryAudioPath ?? "");
+        ProcessSelectedMeetingButton.IsEnabled = !_isRecording && !_isStarting && !_isFinishing &&
+            File.Exists(item is null ? "" : Path.Combine(item.DirectoryPath, "computer-audio.mp3"));
     }
 
     private void OpenPath(string? path)
@@ -959,9 +1237,8 @@ public partial class MainWindow : Window
 
     private static async Task ReadProcessLinesAsync(StreamReader reader, Action<string> log)
     {
-        while (!reader.EndOfStream)
+        while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
         {
-            var line = await reader.ReadLineAsync().ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(line))
             {
                 log(line);
@@ -976,11 +1253,27 @@ public partial class MainWindow : Window
             return;
         }
 
-        Dispatcher.BeginInvoke(() =>
+        _logMessages.Enqueue($"[{DateTimeOffset.Now:HH:mm:ss}] {message}");
+    }
+
+    private void DrainLogMessages()
+    {
+        var lines = new List<string>();
+        while (lines.Count < 200 && _logMessages.TryDequeue(out var message))
         {
-            LogTextBox.AppendText($"[{DateTimeOffset.Now:HH:mm:ss}] {message}{Environment.NewLine}");
-            LogTextBox.ScrollToEnd();
-        });
+            lines.Add(message);
+        }
+        if (lines.Count == 0)
+        {
+            return;
+        }
+        LogTextBox.AppendText(string.Join(Environment.NewLine, lines) + Environment.NewLine);
+        if (LogTextBox.LineCount > 300)
+        {
+            var cutAt = LogTextBox.GetCharacterIndexFromLineIndex(LogTextBox.LineCount - 200);
+            LogTextBox.Text = LogTextBox.Text[cutAt..];
+        }
+        LogTextBox.ScrollToEnd();
     }
 
     private static string FormatTime(TimeSpan value)

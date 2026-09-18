@@ -14,6 +14,10 @@ def status(message):
     print(message, flush=True)
 
 
+def progress(stage):
+    print("MEETING_PROGRESS " + json.dumps({"stage": stage}), flush=True)
+
+
 def ffmpeg_convert(ffmpeg, source, target):
     command = [
         ffmpeg,
@@ -122,6 +126,8 @@ def transcribe_with_parakeet(wav_path, model_name, chunk_seconds, ffmpeg, cache_
     import torch
     import nemo.collections.asr as nemo_asr
     import soundfile as sf
+
+    torch.set_num_threads(4)
 
     status(f"Loading Parakeet model: {model_name}")
     model = nemo_asr.models.ASRModel.from_pretrained(model_name=model_name)
@@ -237,7 +243,7 @@ def load_live_transcript(path, default_chunk_seconds):
     if transcript_path is None or not transcript_path.exists():
         return []
 
-    pattern = re.compile(r"^(\d{1,2}(?::\d{2}){1,2})\s+[^:]+:\s+(.*)$")
+    pattern = re.compile(r"^(\d{1,2}(?::\d{2}){1,2})\s+([^:]+):\s+(.*)$")
     segments = []
     with open(transcript_path, "r", encoding="utf-8") as handle:
         for line in handle:
@@ -248,15 +254,21 @@ def load_live_transcript(path, default_chunk_seconds):
             if not match:
                 continue
             start = float(parse_timestamp(match.group(1)))
-            text = clean_text(match.group(2))
+            source_name = clean_text(match.group(2))
+            source = "microphone" if "microphone" in source_name.lower() else "computer"
+            text = clean_text(match.group(3))
             if not text:
                 continue
-            segments.append({"start": start, "end": start + default_chunk_seconds, "text": text})
+            segments.append({"start": start, "end": start + default_chunk_seconds,
+                             "text": text, "source": source, "sourceName": source_name})
 
     segments.sort(key=lambda item: (item["start"], item["end"]))
-    for index, segment in enumerate(segments):
-        if index + 1 < len(segments):
-            segment["end"] = max(segment["start"] + 0.5, min(segment["end"], segments[index + 1]["start"]))
+    next_start_by_source = {}
+    for segment in reversed(segments):
+        next_start = next_start_by_source.get(segment["source"])
+        if next_start is not None:
+            segment["end"] = max(segment["start"] + 0.5, min(segment["end"], next_start))
+        next_start_by_source[segment["source"]] = segment["start"]
     return dedupe_segments(segments)
 
 
@@ -278,8 +290,10 @@ def trim_repeated_prefix(previous_text, current_text):
 
 def dedupe_segments(segments):
     deduped = []
-    previous_text = ""
+    previous_by_source = {}
     for segment in segments:
+        source = segment.get("source", "computer")
+        previous_text = previous_by_source.get(source, "")
         text = trim_repeated_prefix(previous_text, clean_text(segment.get("text")))
         if not text:
             continue
@@ -290,14 +304,18 @@ def dedupe_segments(segments):
         previous_words = previous_text.split()
         if len(previous_words) > 24:
             previous_text = " ".join(previous_words[-24:])
+        previous_by_source[source] = previous_text
     return deduped
 
 
 def run_diarization(wav_path, work_dir, max_speakers, asr_segments):
+    progress("Loading local NeMo libraries")
     import torch
     from omegaconf import OmegaConf
     from nemo.collections.asr.models import ClusteringDiarizer
     from nemo.collections.asr.models.configs.diarizer_config import NeuralDiarizerInferenceConfig
+
+    torch.set_num_threads(4)
 
     manifest_path = work_dir / "diarization_manifest.json"
     oracle_rttm_path = work_dir / "oracle-asr-vad.rttm"
@@ -330,8 +348,9 @@ def run_diarization(wav_path, work_dir, max_speakers, asr_segments):
     cfg.diarizer.clustering.parameters.max_num_speakers = max_speakers
     cfg.diarizer.clustering.parameters.maj_vote_spk_count = True
 
-    status("Running NeMo speaker diarization...")
+    progress("Loading NeMo speaker model")
     diarizer = ClusteringDiarizer(cfg=cfg)
+    progress("Analysing speakers with NeMo")
     diarizer.diarize()
 
     rttm_path = Path(cfg.diarizer.out_dir) / "pred_rttms" / f"{uniq_id}.rttm"
@@ -424,7 +443,7 @@ def write_diarized_transcript(segments, turns, output_path):
         if not text:
             continue
         if str(segment.get("source", "")).lower() == "microphone":
-            speaker = "Microphone"
+            speaker = "You / Microphone"
         else:
             raw_speaker = speaker_for_segment(segment, turns)
             speaker = mapping.get(raw_speaker, "Speaker 1")
@@ -439,9 +458,11 @@ def write_diarized_transcript(segments, turns, output_path):
     if current_speaker and current_text:
         paragraphs.append((current_speaker, clean_text(" ".join(current_text))))
 
-    with open(output_path, "w", encoding="utf-8") as handle:
+    temporary_output = Path(output_path).with_suffix(".tmp")
+    with open(temporary_output, "w", encoding="utf-8") as handle:
         for speaker, text in paragraphs:
             handle.write(f"{speaker}: {text}\n\n")
+    temporary_output.replace(output_path)
 
     speaker_count = len({speaker for speaker, _ in paragraphs})
     return len(paragraphs), speaker_count
@@ -472,9 +493,10 @@ if __name__ == "__main__":
         work_root.mkdir(parents=True, exist_ok=True)
         wav_path = work_root / "meeting-16k-mono.wav"
 
-        status("Preparing 16 kHz mono audio for NeMo...")
+        progress("Preparing audio for speaker analysis")
         ffmpeg_convert(args.ffmpeg, audio_path, wav_path)
 
+        progress("Loading saved transcript segments")
         segments = load_segments(args.segments_jsonl)
         if segments:
             status(f"Loaded {len(segments)} saved ASR segments.")
@@ -501,23 +523,19 @@ if __name__ == "__main__":
         if not segments:
             output_path.write_text("", encoding="utf-8")
             status(f"No speech text found; wrote empty diarized transcript to {output_path}.")
-            if not args.keep_work_dir:
-                import shutil
-
-                shutil.rmtree(work_root, ignore_errors=True)
             sys.exit(0)
 
         diarization_segments = [segment for segment in segments if str(segment.get("source", "")).lower() != "microphone"]
-        if not diarization_segments:
-            diarization_segments = segments
 
-        turns = run_diarization(wav_path, work_root, max(1, args.max_speakers), diarization_segments)
+        turns = run_diarization(wav_path, work_root, max(1, args.max_speakers), diarization_segments) if diarization_segments else []
+        progress("Writing speaker transcript")
         paragraph_count, speaker_count = write_diarized_transcript(segments, turns, output_path)
         status(f"Wrote {output_path} with {paragraph_count} speaker blocks across {speaker_count} detected speaker(s).")
-        if not args.keep_work_dir:
-            import shutil
-
-            shutil.rmtree(work_root, ignore_errors=True)
     except Exception:
         traceback.print_exc()
         sys.exit(1)
+    finally:
+        if not args.keep_work_dir and "work_root" in locals():
+            import shutil
+
+            shutil.rmtree(work_root, ignore_errors=True)

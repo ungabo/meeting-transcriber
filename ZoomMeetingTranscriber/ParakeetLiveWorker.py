@@ -119,6 +119,7 @@ def main():
         emit({"type": "status", "message": "Importing PyTorch and NeMo..."})
         import torch
         import nemo.collections.asr as nemo_asr
+        torch.set_num_threads(4)
     except Exception as exc:
         emit(
             {
